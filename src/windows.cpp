@@ -1,0 +1,730 @@
+#define NOMINMAX
+#include "game_ui.hpp"
+#include <algorithm>
+#include <mutex>
+#include <windows.h>
+#include <xaudio2.h>
+#include <xinput.h>
+extern "C" {
+void *app_new();
+void app_free(void *);
+const uint8_t *app_icon(void *, uint32_t *, uint32_t *);
+const uint8_t *app_step(void *, uint32_t, int);
+}
+static IXAudio2 *audio;
+static IXAudio2MasteringVoice *master;
+static IXAudio2SourceVoice *voices[12];
+static void mute_all() {
+  for (auto &v : voices)
+    if (v) {
+      v->DestroyVoice();
+      v = nullptr;
+    }
+}
+static void audio_close() {
+  mute_all();
+  if (master) {
+    master->DestroyVoice();
+    master = nullptr;
+  }
+  if (audio) {
+    audio->Release();
+    audio = nullptr;
+  }
+}
+extern "C" void gain(float g) {
+  if (master)
+    master->SetVolume(g);
+}
+extern "C" void sound(int, const uint8_t *pcm, uint32_t size, float volume) {
+  if (!audio) {
+    if (FAILED(XAudio2Create(&audio)))
+      return;
+    if (FAILED(audio->CreateMasteringVoice(&master))) {
+      audio_close();
+      return;
+    }
+  }
+  gain(volume);
+  for (auto &v : voices) {
+    if (v) {
+      XAUDIO2_VOICE_STATE st{};
+      v->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+      if (st.BuffersQueued)
+        continue;
+    } else {
+      WAVEFORMATEX f{WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0};
+      if (FAILED(audio->CreateSourceVoice(&v, &f)))
+        return;
+    }
+    XAUDIO2_BUFFER buf{};
+    buf.AudioBytes = size;
+    buf.pAudioData = pcm;
+    buf.Flags = XAUDIO2_END_OF_STREAM;
+    if (SUCCEEDED(v->SubmitSourceBuffer(&buf)))
+      v->Start();
+    return;
+  }
+}
+static bool focused() {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+  return pid == GetCurrentProcessId();
+}
+static unsigned keys(bool phone = false) {
+  static DWORD pad = 4;
+  static ULONGLONG nextSearch = 0;
+  XINPUT_STATE st{};
+  if (pad < 4 && XInputGetState(pad, &st) != ERROR_SUCCESS)
+    pad = 4;
+  if (pad == 4 && GetTickCount64() >= nextSearch) {
+    nextSearch = GetTickCount64() + 1000;
+    for (DWORD i = 0; i < 4; ++i)
+      if (XInputGetState(i, &st) == ERROR_SUCCESS) {
+        pad = i;
+        break;
+      }
+  }
+  if (pad == 4)
+    st = {};
+  auto b = st.Gamepad.wButtons;
+  auto k = [](int code) { return (GetAsyncKeyState(code) & 0x8000) != 0; };
+  return ((k(VK_SPACE) || (b & XINPUT_GAMEPAD_X)) ? 1 : 0) |
+         ((k(VK_UP) || k(VK_OEM_PLUS) || (b & XINPUT_GAMEPAD_RIGHT_SHOULDER))
+              ? 2
+              : 0) |
+         ((k(VK_DOWN) || k(VK_OEM_MINUS) || (b & XINPUT_GAMEPAD_LEFT_SHOULDER))
+              ? 4
+              : 0) |
+         ((k('V') || (b & XINPUT_GAMEPAD_Y)) ? 8 : 0) |
+         (((!phone && k(VK_ESCAPE)) || k(VK_BACK) || (b & XINPUT_GAMEPAD_B))
+              ? 16
+              : 0);
+}
+#include <atomic>
+#include <cstdio>
+#include <initializer_list>
+struct Quad {
+  float pos[4], angle, uv[4];
+  uint8_t color[4];
+};
+static_assert(sizeof(Quad) == 40);
+extern "C" const uint8_t *phone_atlas(void *);
+extern "C" const Quad *phone_draws(void *, uint32_t *);
+static vise_gameui_api_v1 ui{};
+static vise_handle_t tick_id{};
+static const vise_host_api_v1 *api;
+static void *app;
+static uint64_t icon, atlas;
+static uint32_t tile;
+static bool active;
+static unsigned tail;
+static std::mutex guard;
+static uint8_t pixels[288 * 512 * 4]; // desktop only
+static void (*block)(uint32_t);
+static void (*blockKey)(int);
+static constexpr uint64_t allocRT = 0x1C97BB4B57671734ULL,
+                          bindRT = 0x8322B5196D98C143ULL,
+                          freeRT = 0xB349B42239365CDFULL;
+static constexpr uint64_t setRT = 0xD72A98A81AAF321EULL,
+                          sprite = 0x9F47B86CD5A28148ULL,
+                          order = 0xE374C7EB303387C6ULL;
+static constexpr uint64_t disable = 0xF863094301664992ULL;
+static unsigned releaseTicks;
+static bool diagnosticHeld;
+static void note(const char *s) {
+  if (api && api->log)
+    api->log(api->ctx, VISE_LOG_INFO, {s, strlen(s)});
+}
+template <class T> static T sym(HMODULE m, const char *n) {
+  return m ? reinterpret_cast<T>(GetProcAddress(m, n)) : nullptr;
+}
+static uint32_t joaat(const char *s) {
+  uint32_t h = 0;
+  while (*s) {
+    h += uint8_t(*s++);
+    h += h << 10;
+    h ^= h >> 6;
+  }
+  h += h << 3;
+  h ^= h >> 11;
+  return h + (h << 15);
+}
+static uint32_t bits(float v) {
+  uint32_t n;
+  memcpy(&n, &v, 4);
+  return n;
+}
+static bool call(uint64_t hash, std::initializer_list<uint64_t> args) {
+  vise_native_ctx_v1 c{};
+  c.size = sizeof c;
+  c.arg_count = uint32_t(args.size());
+  std::copy(args.begin(), args.end(), c.args);
+  return api->invoke_native(api->ctx, hash, &c) == VISE_OK;
+}
+static bool query(uint64_t hash, std::initializer_list<uint64_t> args,
+                  uint32_t &out) {
+  vise_native_ctx_v1 c{};
+  c.size = sizeof c;
+  c.arg_count = uint32_t(args.size());
+  std::copy(args.begin(), args.end(), c.args);
+  if (api->invoke_native(api->ctx, hash, &c) != VISE_OK || !c.return_count)
+    return false;
+  out = uint32_t(c.returns[0]);
+  return true;
+}
+static constexpr uint64_t getRT = 0x05DB53CE80F94EE6ULL,
+                          hasSprite = 0x42128CC45D5AE796ULL;
+// 16-byte VISE native handles occupy two argument and result cells.
+struct Entity {
+  uint64_t lo = 0, hi = 0;
+  explicit operator bool() const { return lo || hi; }
+  bool operator==(Entity b) const { return lo == b.lo && hi == b.hi; }
+};
+static Entity entity(uint64_t hash, Entity parent = {}) {
+  vise_native_ctx_v1 c{};
+  c.size = sizeof c;
+  if (parent) {
+    c.arg_count = 2;
+    c.args[0] = parent.lo;
+    c.args[1] = parent.hi;
+  }
+  if (api->invoke_native(api->ctx, hash, &c) != VISE_OK || c.return_count < 2)
+    return {};
+  return {c.returns[0], c.returns[1]};
+}
+static Entity handset() {
+  Entity p = entity(0x6471F11FF69D8A77ULL);
+  uint32_t model = 0;
+  if (!p || !query(0xC9C4698B309482AEULL, {p.lo, p.hi}, model) || !model)
+    return {};
+  for (auto hash : {0x562E4C2A72A20A2FULL, 0xECDA45FE2912BC38ULL}) {
+    Entity e = entity(hash, p);
+    uint32_t m = 0;
+    if (e && query(0x6DEF2C9A2589560CULL, {e.lo, e.hi}, m) && m == model)
+      return e;
+  }
+  return {};
+}
+// Lifecycle informed by Palmshift/docs/renderer.md and dazacode/phone-kit.
+// The Rust renderer supplies its own native atlas quads directly.
+struct Display {
+  Entity phone{};
+  uint32_t original = 0, own = 0, frames = 0;
+  bool sent = false, confirmed = false, restoring = false;
+  ULONGLONG settle = 0, retryAt = 0;
+  bool read(uint32_t &v) const {
+    return query(getRT, {phone.lo, phone.hi, 0}, v);
+  }
+  bool bind(uint32_t v) const {
+    return call(bindRT, {phone.lo, phone.hi, 0, v});
+  }
+  void report(const char *event, uint32_t v) const {
+    char buf[220];
+    std::snprintf(
+        buf, sizeof buf,
+        "[Flappy R8] %s home=%u private=%u slot=%u frames=%u confirmed=%d",
+        event, original, own, v, frames, int(confirmed));
+    note(buf);
+  }
+  bool prepare(Entity e) {
+    phone = e;
+    uint32_t ready = 0;
+    if (!query(hasSprite, {atlas, joaat("flappy_r6_atlas")}, ready) || !ready) {
+      note("[Flappy R8] atlas unavailable");
+      return false;
+    }
+    if (!read(original) || int32_t(original) <= 0) {
+      report("missing phone display", original);
+      return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+      uint32_t id = 0;
+      if (!query(allocRT, {690, 1206, 28, 0}, id) || int32_t(id) <= 0) {
+        report("allocation failed", id);
+        return false;
+      }
+      if (id == original) {
+        report("Home ID returned; no ownership taken", id);
+        continue;
+      }
+      own = id;
+      report("handset found, warming display", original);
+      return true;
+    }
+    return false;
+  }
+  bool advance(bool diagnostic) {
+    uint32_t v = 0;
+    if (!read(v))
+      return false;
+    if (diagnostic)
+      report("Shift+B", v);
+    if (frames <= 3 && v != original) {
+      report("display changed during warmup", v);
+      return false;
+    }
+    if (frames == 3) {
+      sent = true;
+      if (!bind(own))
+        return false;
+      report("swap queued", v);
+    } else if (sent) {
+      if (v == own) {
+        if (!confirmed) {
+          confirmed = true;
+          report("display confirmed", v);
+        }
+      } else if (confirmed || (int32_t(v) > 0 && v != original)) {
+        report("display taken over", v);
+        return false;
+      } else if (frames == 4 || frames == 33 || frames == 184 || frames == 600)
+        // GTA can keep reporting Home for the entire visible session.
+        report("unconfirmed display, continuing", v);
+    }
+    return true;
+  }
+  void release(bool shutdown = false) {
+    if (!own) {
+      *this = {};
+      return;
+    }
+    uint32_t v = 0;
+    if (sent) {
+      uint32_t exists = 1;
+      const bool gone =
+          query(0xD1F0E9882BD42914ULL, {phone.lo, phone.hi}, exists) && !exists;
+      const bool readable = !gone && read(v);
+      if (gone || ((!readable || int32_t(v) <= 0) && !(handset() == phone))) {
+        // A forced put-away can destroy the old phone during the settle delay.
+        // Never request Home on a destroyed or replacement handset.
+        report("handset removed, retiring display", v);
+        sent = false;
+        settle = 0;
+      } else if (!readable || int32_t(v) <= 0) {
+        return;
+      } else if (v == original || v == own) {
+        if (!restoring || (v == own && GetTickCount64() >= retryAt)) {
+          if (!bind(original))
+            return;
+          retryAt = GetTickCount64() + 250;
+          restoring = true;
+          settle = 0;
+          report("restore queued", v);
+          if (!read(v))
+            return;
+        }
+        if (v != original) {
+          settle = 0;
+          return;
+        }
+      } else {
+        report("other display preserved", v);
+        sent = false;
+      }
+    }
+    if (!settle)
+      settle = GetTickCount64() + 500;
+    if (!shutdown && GetTickCount64() < settle)
+      return;
+    if (call(freeRT, {own})) {
+      report("released private display", v);
+      *this = {};
+    }
+  }
+};
+static Display display;
+// Cleanup is independent of the next launch. A busy slot on an older
+// handset must never block a different phone or be freed while bound.
+static Display retiring[4];
+static void reap(bool shutdown = false) {
+  for (auto &old : retiring)
+    if (old.own)
+      old.release(shutdown);
+}
+static void retire() {
+  display.release();
+  if (display.own)
+    for (auto &old : retiring)
+      if (!old.own) {
+        old = display;
+        display = {};
+        break;
+      }
+}
+static ULONGLONG deadline;
+static bool pendingLaunch;
+static bool draw(uint32_t id) {
+  uint32_t count = 0;
+  const Quad *batch = phone_draws(app, &count);
+  uint32_t previous = 0;
+  if (!id || !atlas || !count || count > 96 ||
+      !query(0x92C93F43E72CA7D7ULL, {}, previous) || previous == id ||
+      int32_t(previous) < 0 || !call(setRT, {id}))
+    return false;
+  bool ok = true;
+  for (unsigned i = 0; i < count && ok; ++i) {
+    const auto &q = batch[i];
+    ok = call(sprite,
+              {atlas, joaat("flappy_r6_atlas"), bits(q.pos[0]), bits(q.pos[1]),
+               bits(q.pos[2]), bits(q.pos[3]), bits(q.angle), q.color[0],
+               q.color[1], q.color[2], q.color[3], bits(q.uv[0]), bits(q.uv[1]),
+               bits(q.uv[2]), bits(q.uv[3])});
+  }
+  return call(setRT, {previous}) && ok;
+}
+static unsigned sdlKeys() {
+  auto m = GetModuleHandleW(L"SDL3.dll");
+  auto list = sym<uint32_t *(*)(int *)>(m, "SDL_GetGamepads");
+  auto get = sym<void *(*)(uint32_t)>(m, "SDL_GetGamepadFromID");
+  auto button = sym<bool (*)(void *, int)>(m, "SDL_GetGamepadButton");
+  auto release = sym<void (*)(void *)>(m, "SDL_free");
+  if (!list || !get || !button || !release)
+    return 0;
+  unsigned mask = 0;
+  int n = 0;
+  auto ids = list(&n);
+  if (ids) {
+    for (int i = 0; i < n; ++i)
+      if (auto p = get(ids[i])) {
+        mask |= button(p, 2) ? 1 : 0;
+        mask |= button(p, 10) ? 2 : 0;
+        mask |= button(p, 9) ? 4 : 0;
+        mask |= button(p, 3) ? 8 : 0;
+        mask |= button(p, 1) ? 16 : 0;
+      }
+    release(ids);
+  }
+  return mask;
+}
+// Keep the handset's navigation separate from world movement. ViceHook
+// clears these key blocks and the compatibility mask on the next tick.
+static void shield(unsigned input = 0) {
+  constexpr uint32_t padNavigation = 2; // VH_BLOCK_PAD_NAV only
+  block(padNavigation);
+  static constexpr int appKeys[] = {VK_SPACE,    VK_BACK,      VK_UP, VK_DOWN,
+                                    VK_OEM_PLUS, VK_OEM_MINUS, 'V'};
+  for (int key : appKeys)
+    blockKey(key);
+  auto suppress =
+      sym<void(WINAPI *)(WORD)>(GetModuleHandleW(L"xinput1_4.dll"),
+                                "vise_xinput_set_compat_suppress_mask");
+  if (suppress)
+    suppress(0xF30F); // face, D-pad, shoulders. Both sticks and triggers pass
+                      // through.
+  // The phone uses game menu, script pad and frontend actions. Suppress
+  // those even if another input layer maps a second key to Select.
+  static constexpr uint32_t actions[] = {
+      0x911CB09E, 0x0DC15ADD, 0x6319DB71, 0x4403F97F, 0xB1DA5574, 0x05CA7C52,
+      0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4, 0x65F9EC5B, 0x82A9B758, 0xDEB34313,
+      0x43DBF61F, 0x37933367, 0xC7B5340A, 0x308588E6, 0x22A3B800, 0x156F7119,
+      0xFBD7B3E6, 0xA4DB0458, 0x6DB8C62F, 0xD596CFB0, 0x771D6E13, 0x7C0162C0,
+      0xCBD5B26E, 0xE624C062, 0xE885EF16, 0x110AD1D2, 0x91E9231C, 0x17BEC168,
+      0x4CF871D0, // phone
+      0xD9D0E1C0, // jump (Space)
+      0x65D24C98, // vehicle handbrake (Space)
+      0x7F8D09B8, // camera switch (V)
+  };
+  for (auto h : actions)
+    call(disable, {0, h, 0});
+  if (input & 8) { // Avoid exiting the car while toggling volume on Y.
+    call(disable, {0, 0xFEFAB9B4, 0});
+    call(disable, {0, 0xCEFD9220, 0});
+  }
+}
+static void close_app() {
+  if (!active)
+    return;
+  active = false;
+  pendingLaunch = false;
+  diagnosticHeld = false;
+  retire();
+  tail = 3;
+  releaseTicks = 0;
+  ui.phone_overlay_set(ui.ctx, tile, 0, nullptr);
+
+  mute_all();
+  note("[Flappy R8] returned phone controls");
+}
+
+static void tick(void *, double) {
+  std::lock_guard<std::mutex> lock(guard);
+  if (!app)
+    return;
+  reap();
+  if (!active && display.own)
+    display.release();
+  if (!icon) {
+    uint32_t w, h;
+    auto p = app_icon(app, &w, &h);
+    if (ui.picture_rgba(ui.ctx, "flappy_bird_icon", w, h, p, size_t(w) * h * 4,
+                        &icon) != VISE_OK ||
+        !icon) {
+      icon = 0;
+      return;
+    }
+  }
+  if (!tile) {
+    uint32_t id = 0;
+    auto r = ui.phone_app_add(ui.ctx, "flappy_bird", "Flappy Bird", icon, &id);
+    if ((r == VISE_OK || r == VISE_ERR_UNAVAILABLE) && id)
+      tile = id;
+    if (!tile)
+      return;
+  }
+  int32_t open = 0;
+  if (ui.phone_is_open(ui.ctx, &open) != VISE_OK || !open) {
+    close_app();
+    pendingLaunch = false;
+    tail = 0;
+    return;
+  }
+  uint32_t id = 0;
+  ui.phone_app_poll(ui.ctx, tile, &id);
+  if (tail) {
+    shield();
+    if (++releaseTicks > 60) {
+      tail = 0;
+      return;
+    }
+    if (!focused() || !(keys(true) | sdlKeys()))
+      --tail;
+    return;
+  }
+  bool restart = false;
+  if (!active && id == tile) {
+    pendingLaunch = true;
+    deadline = GetTickCount64() + 1500;
+  }
+  if (!active && pendingLaunch) {
+    if (GetTickCount64() >= deadline) {
+      pendingLaunch = false;
+      note("[Flappy R8] no ready handset before launch deadline");
+      return;
+    }
+    if (display.own)
+      return;
+    Entity e = handset();
+    if (!e)
+      return;
+    for (const auto &old : retiring)
+      if (old.own &&
+          ((old.phone == e && old.sent) || old.settle > GetTickCount64()))
+        return;
+    pendingLaunch = false;
+    if (!atlas &&
+        ui.picture_rgba(ui.ctx, "flappy_r6_atlas", 2048, 2048, phone_atlas(app),
+                        16777216, &atlas) != VISE_OK) {
+      atlas = 0;
+      note("[Flappy R8] atlas upload refused");
+      return;
+    }
+    if (!display.prepare(e))
+      return;
+    if (ui.phone_overlay_set(ui.ctx, tile, 1, "Flappy Bird") != VISE_OK) {
+      display.release();
+      return;
+    }
+    active = true;
+    restart = true;
+  }
+  if (!active)
+    return;
+  if (ui.phone_screen_state) {
+    vise_gameui_phone_state_v1 s{};
+    s.size = sizeof s;
+    if (ui.phone_screen_state(ui.ctx, &s) == VISE_OK &&
+        s.overlay_token != tile) {
+      close_app();
+      return;
+    }
+  }
+  bool chord = focused() && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+               (GetAsyncKeyState('B') & 0x8000);
+  bool diagnostic = chord && !diagnosticHeld;
+  diagnosticHeld = chord;
+  if ((!restart && !(handset() == display.phone)) ||
+      !display.advance(diagnostic)) {
+    close_app();
+    return;
+  }
+  unsigned input = focused() ? (keys(true) | sdlKeys()) : 0;
+  shield(input);
+  if (!app_step(app, input, restart)) {
+    close_app();
+    return;
+  }
+  if (!draw(display.own)) {
+    note("[Flappy R8] drawing failed");
+    close_app();
+    return;
+  }
+  if (display.frames < UINT32_MAX)
+    ++display.frames;
+}
+extern "C" int bridge_init(const vise_host_api_v1 *host,
+                           vise_plugin_info_v1 *info) {
+  if (!info || !vise_host_compatible(host) || !host->register_tick ||
+      !host->unregister_tick || !host->invoke_native)
+    return VISE_ERR_ABI_MISMATCH;
+  *info = {sizeof(*info),       VISE_ABI_MAJOR, VISE_ABI_MINOR,
+           {"Flappy Bird", 11}, {"0.8.0", 5},   {"Private port", 12}};
+  auto core = GetModuleHandleW(L"vise_core.dll");
+  auto vh = GetModuleHandleW(L"ViceHook.dll");
+  auto get = sym<int (*)(void *, uint32_t)>(core, "vise_core_get_gameui_api");
+  blockKey = sym<decltype(blockKey)>(vh, "blockGameKey");
+  block = sym<decltype(block)>(vh, "blockGameInput");
+  ui = {};
+  if (!get || !get(&ui, sizeof ui) || ui.version != 1 || !ui.phone_app_add ||
+      !ui.phone_app_poll || !ui.phone_is_open || !ui.picture_rgba ||
+      !ui.phone_overlay_set || !block || !blockKey)
+    return VISE_ERR_UNAVAILABLE;
+  api = host;
+  app = app_new();
+  if (!app)
+    return VISE_ERR_UNAVAILABLE;
+  pendingLaunch = false;
+  tail = 0;
+
+  auto r = host->register_tick(host->ctx, tick, nullptr, &tick_id);
+  if (r != VISE_OK) {
+    app_free(app);
+    app = nullptr;
+    return r;
+  }
+  note("[Flappy R8] phone renderer initialized");
+  return VISE_OK;
+}
+extern "C" void bridge_stop(const vise_host_api_v1 *host) {
+
+  host->unregister_tick(host->ctx, tick_id);
+
+  std::lock_guard<std::mutex> lock(guard);
+  if (!app)
+    return;
+  close_app();
+  reap(true);
+  if (display.own)
+    display.release(true);
+  if (tile && ui.phone_app_remove)
+    ui.phone_app_remove(ui.ctx, tile);
+  if (ui.picture_release) {
+    if (icon)
+      ui.picture_release(ui.ctx, icon);
+    if (atlas)
+      ui.picture_release(ui.ctx, atlas);
+  }
+  tile = 0;
+  icon = atlas = 0;
+  audio_close();
+  app_free(app);
+  app = nullptr;
+}
+
+static LRESULT CALLBACK wnd(HWND w, UINT m, WPARAM a, LPARAM b) {
+  if (m == WM_DESTROY) {
+    PostQuitMessage(0);
+    return 0;
+  }
+  return DefWindowProcW(w, m, a, b);
+}
+extern "C" void desktop() {
+  SetProcessDPIAware();
+  auto inst = GetModuleHandleW(nullptr);
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = wnd;
+  wc.hInstance = inst;
+  wc.lpszClassName = L"FlappyBirdPrivate";
+  wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+  RegisterClassW(&wc);
+  RECT work{};
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  int h = std::min(1024, int(work.bottom - work.top) - 90);
+  h -= h % 16;
+  int w = h * 9 / 16;
+  RECT box{0, 0, w, h};
+  DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+  AdjustWindowRect(&box, style, FALSE);
+  auto window = CreateWindowW(
+      wc.lpszClassName, L"Flappy Bird   |   Space / X     Volume: V / Y",
+      style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, box.right - box.left,
+      box.bottom - box.top, nullptr, nullptr, inst, nullptr);
+  if (!window)
+    return;
+  auto co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  timeBeginPeriod(1);
+  auto a = app_new();
+  if (!a) {
+    DestroyWindow(window);
+    MessageBoxW(nullptr, L"Run BuildLocal with your APK first.",
+                L"Local assets missing", MB_OK);
+    timeEndPeriod(1);
+    if (SUCCEEDED(co))
+      CoUninitialize();
+    return;
+  }
+  BITMAPINFO bmi{};
+  auto &b = bmi.bmiHeader;
+  b.biSize = sizeof b;
+  b.biWidth = 288;
+  b.biHeight = -512;
+  b.biPlanes = 1;
+  b.biBitCount = 32;
+  auto dc = GetDC(window);
+  MSG msg{};
+  bool done = false;
+  LARGE_INTEGER freq{}, prev{}, now{};
+  QueryPerformanceFrequency(&freq);
+  while (!done) {
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      if (msg.message == WM_QUIT)
+        done = true;
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+    if (done)
+      break;
+    QueryPerformanceCounter(&now);
+    if (now.QuadPart - prev.QuadPart < freq.QuadPart / 120) {
+      Sleep(1);
+      continue;
+    }
+    prev = now;
+    auto p = app_step(a, focused() ? keys() : 0, 0);
+    if (!p)
+      break;
+    if (IsIconic(window)) {
+      Sleep(25);
+      continue;
+    }
+    for (size_t i = 0; i < sizeof pixels; i += 4) {
+      pixels[i] = p[i + 2];
+      pixels[i + 1] = p[i + 1];
+      pixels[i + 2] = p[i];
+      pixels[i + 3] = 255;
+    }
+    StretchDIBits(dc, 0, 0, w, h, 0, 0, 288, 512, pixels, &bmi, DIB_RGB_COLORS,
+                  SRCCOPY);
+  }
+  ReleaseDC(window, dc);
+  if (IsWindow(window))
+    DestroyWindow(window);
+  app_free(a);
+  audio_close();
+  timeEndPeriod(1);
+  if (SUCCEEDED(co))
+    CoUninitialize();
+}
+
+extern "C" const uint8_t *local_resource(uint16_t id, uint32_t *size) {
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&local_resource), &module))
+    return nullptr;
+  auto info = FindResourceW(module, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10));
+  if (!info)
+    return nullptr;
+  *size = SizeofResource(module, info);
+  return static_cast<const uint8_t *>(LockResource(LoadResource(module, info)));
+}

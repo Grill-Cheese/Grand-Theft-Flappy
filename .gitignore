@@ -1,0 +1,17 @@
+target/
+Private builds/
+*.apk
+*.apks
+*.xapk
+*.asi
+*.exe
+*.dll
+*.partial
+*.zip
+*.pdb
+*.ogg
+*.raw
+*.png
+assets/
+verify/
+*.log
