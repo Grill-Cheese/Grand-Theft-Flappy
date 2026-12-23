@@ -1,11 +1,14 @@
 #include <string_view>
 #define NOMINMAX
+#include "dualsense.hpp"
 #include "game_ui.hpp"
 #include <algorithm>
 #include <mutex>
 #include <windows.h>
 #include <xaudio2.h>
 #include <xinput.h>
+static ds::Reader dualSense;
+static unsigned controllers(bool phone);
 extern "C" {
 void *app_new();
 void app_free(void *);
@@ -75,18 +78,25 @@ static bool focused() {
 extern "C" uint64_t app_bindings(void *);
 static unsigned click;
 static uint64_t layout;
-static constexpr WORD pads[] = {XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_RIGHT_SHOULDER,
-                                XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_Y,
-                                XINPUT_GAMEPAD_A};
-static WORD boundPad() { return pads[(layout >> 32) & 15]; }
-static unsigned padKeys(WORD b) {
+static constexpr WORD pads[] = {XINPUT_GAMEPAD_X,
+                                XINPUT_GAMEPAD_RIGHT_SHOULDER,
+                                XINPUT_GAMEPAD_LEFT_SHOULDER,
+                                XINPUT_GAMEPAD_Y,
+                                XINPUT_GAMEPAD_A,
+                                ds::Touch};
+static WORD boundPad(bool ps = false) {
+  return pads[(layout >> (ps ? 40 : 32)) & 7];
+}
+static unsigned padKeys(WORD b, bool ps = false) {
   unsigned mask = (b & XINPUT_GAMEPAD_B) ? 16 : 0;
-  if (b & boundPad())
+  if (ps)
+    mask |= 8; // device indicator, never an action
+  if (b & boundPad(ps))
     mask |= 1;
-  if (b & XINPUT_GAMEPAD_X)
+  if (b & (ps ? XINPUT_GAMEPAD_A : XINPUT_GAMEPAD_X))
     mask |= 128;
   if (((layout >> 8) & 255) == 2)
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < (ps ? 6 : 5); i++)
       if (b & pads[i])
         mask |= 1u << (10 + i);
   if (b & XINPUT_GAMEPAD_DPAD_LEFT)
@@ -107,7 +117,7 @@ static unsigned menuStick(int x, int up) {
     return x > 22000 ? 64 : x < -22000 ? 32 : 0;
   return up > 22000 ? 256 : up < -22000 ? 512 : 0;
 }
-static unsigned keys(bool phone = false) {
+static unsigned xboxKeys() {
   static DWORD pad = 4;
   static ULONGLONG nextSearch = 0;
   XINPUT_STATE st{};
@@ -124,8 +134,11 @@ static unsigned keys(bool phone = false) {
   if (pad == 4)
     st = {};
   auto b = st.Gamepad.wButtons;
+  return padKeys(b) | menuStick(st.Gamepad.sThumbLX, st.Gamepad.sThumbLY);
+}
+static unsigned keys(bool phone = false) {
   auto k = [](int code) { return (GetAsyncKeyState(code) & 0x8000) != 0; };
-  unsigned m = padKeys(b) | menuStick(st.Gamepad.sThumbLX, st.Gamepad.sThumbLY);
+  unsigned m = controllers(phone);
   if (k(layout & 255))
     m |= 1;
   if (k(VK_SPACE))
@@ -277,7 +290,7 @@ struct Display {
     char buf[220];
     std::snprintf(
         buf, sizeof buf,
-        "[Flappy R12] %s home=%u private=%u slot=%u frames=%u confirmed=%d",
+        "[Flappy R13] %s home=%u private=%u slot=%u frames=%u confirmed=%d",
         event, original, own, v, frames, int(confirmed));
     note(buf);
   }
@@ -285,7 +298,7 @@ struct Display {
     phone = e;
     uint32_t ready = 0;
     if (!query(hasSprite, {atlas, joaat(atlasName)}, ready) || !ready) {
-      note("[Flappy R12] atlas unavailable");
+      note("[Flappy R13] atlas unavailable");
       return false;
     }
     if (!read(original) || int32_t(original) <= 0) {
@@ -434,6 +447,10 @@ static unsigned sdlKeys() {
   auto get = sym<void *(*)(uint32_t)>(m, "SDL_GetGamepadFromID");
   auto axis = sym<short (*)(void *, int)>(m, "SDL_GetGamepadAxis");
   auto button = sym<bool (*)(void *, int)>(m, "SDL_GetGamepadButton");
+  auto type = sym<int (*)(void *)>(m, "SDL_GetGamepadType");
+  auto finger =
+      sym<bool (*)(void *, int, int, bool *, float *, float *, float *)>(
+          m, "SDL_GetGamepadTouchpadFinger");
   auto release = sym<void (*)(void *)>(m, "SDL_free");
   if (!list || !get || !button || !release)
     return 0;
@@ -449,6 +466,21 @@ static unsigned sdlKeys() {
         for (int i = 0; i < 15; ++i)
           if (map[i] && button(p, i))
             buttons |= map[i];
+        if (type && type(p) == 6) {
+          bool down = button(p, 20);
+          if (finger)
+            for (int f = 0; f < 2; f++) {
+              bool touch = false;
+              float x, y, pressure;
+              if (finger(p, 0, f, &touch, &x, &y, &pressure) && touch)
+                down = true;
+            }
+          if (down)
+            buttons |= ds::Touch;
+          release(ids);
+          return padKeys(buttons, true) |
+                 (axis ? menuStick(axis(p, 0), -int(axis(p, 1))) : 0);
+        }
         mask |= padKeys(buttons);
         if (axis && ((layout >> 48) & 1))
           mask |= menuStick(axis(p, 0), -int(axis(p, 1)));
@@ -456,6 +488,24 @@ static unsigned sdlKeys() {
     release(ids);
   }
   return mask;
+}
+static unsigned controllers(bool phone) {
+  auto s =
+      dualSense.poll(boundPad(true) == ds::Touch || ((layout >> 8) & 255) == 2);
+  static ds::Transport previous = ds::None;
+  if (phone && previous != s.mode) {
+    previous = s.mode;
+    const char *messages[] = {"[Flappy R13] DualSense HID disconnected",
+                              "[Flappy R13] DualSense Bluetooth basic",
+                              "[Flappy R13] DualSense USB",
+                              "[Flappy R13] DualSense Bluetooth enhanced"};
+    note(messages[s.mode]);
+  }
+  // Prefer the physical controller over duplicate virtual Xbox reports.
+  if (s.mode)
+    return padKeys(s.buttons, true) | menuStick(s.x, s.up);
+  unsigned other = phone ? sdlKeys() : 0;
+  return (other & 8) ? other : (other | xboxKeys());
 }
 // Keep the handset's navigation separate from world movement. ViceHook
 // clears these key blocks and the compatibility mask on the next tick.
@@ -473,7 +523,8 @@ static void shield(unsigned input = 0) {
       sym<void(WINAPI *)(WORD)>(GetModuleHandleW(L"xinput1_4.dll"),
                                 "vise_xinput_set_compat_suppress_mask");
   if (suppress)
-    suppress(0xF00F | boundPad() | ((((layout >> 8) & 255) == 2) ? 0x300 : 0));
+    suppress(0xF00F | (boundPad(input & 8) & 0xF300) |
+             ((((layout >> 8) & 255) == 2) ? 0x300 : 0));
   // The phone uses game menu, script pad and frontend actions. Suppress
   // those even if another input layer maps a second key to Select.
   static constexpr uint32_t actions[] = {
@@ -491,7 +542,8 @@ static void shield(unsigned input = 0) {
     call(disable, {0, h, 0});
   if ((layout & 255) == 'V' || (input >> 25) == 'V')
     call(disable, {0, 0x7F8D09B8, 0});
-  if ((input & (1u << 13)) || ((input & 1) && boundPad() == XINPUT_GAMEPAD_Y)) {
+  if ((input & (1u << 13)) ||
+      ((input & 1) && boundPad(input & 8) == XINPUT_GAMEPAD_Y)) {
     call(disable, {0, 0xFEFAB9B4, 0});
     call(disable, {0, 0xCEFD9220, 0});
   }
@@ -508,7 +560,7 @@ static void close_app() {
   ui.phone_overlay_set(ui.ctx, tile, 0, nullptr);
 
   mute_all();
-  note("[Flappy R12] returned phone controls");
+  note("[Flappy R13] returned phone controls");
 }
 
 static void tick(void *, double) {
@@ -552,7 +604,7 @@ static void tick(void *, double) {
       tail = 0;
       return;
     }
-    if (!focused() || !(keys(true) | sdlKeys()))
+    if (!focused() || !(keys(true) & ~8u))
       --tail;
     return;
   }
@@ -564,7 +616,7 @@ static void tick(void *, double) {
   if (!active && pendingLaunch) {
     if (GetTickCount64() >= deadline) {
       pendingLaunch = false;
-      note("[Flappy R12] no ready handset before launch deadline");
+      note("[Flappy R13] no ready handset before launch deadline");
       return;
     }
     if (display.own)
@@ -581,7 +633,7 @@ static void tick(void *, double) {
         ui.picture_rgba(ui.ctx, atlasName, 2048, 2048, phone_atlas(app),
                         16777216, &atlas) != VISE_OK) {
       atlas = 0;
-      note("[Flappy R12] atlas upload refused");
+      note("[Flappy R13] atlas upload refused");
       return;
     }
     if (!display.prepare(e))
@@ -609,14 +661,14 @@ static void tick(void *, double) {
     return;
   }
   layout = app_bindings(app);
-  unsigned input = focused() ? (keys(true) | sdlKeys()) : 0;
+  unsigned input = focused() ? keys(true) : 0;
   shield(input);
   if (!app_step(app, input, restart)) {
     close_app();
     return;
   }
   if (!draw(display.own)) {
-    note("[Flappy R12] drawing failed");
+    note("[Flappy R13] drawing failed");
     close_app();
     return;
   }
@@ -629,7 +681,7 @@ extern "C" int bridge_init(const vise_host_api_v1 *host,
       !host->unregister_tick || !host->invoke_native)
     return VISE_ERR_ABI_MISMATCH;
   *info = {sizeof(*info),       VISE_ABI_MAJOR, VISE_ABI_MINOR,
-           {"Flappy Bird", 11}, {"0.12.0", 6},  {"Private port", 12}};
+           {"Flappy Bird", 11}, {"0.13.0", 6},  {"Private port", 12}};
   auto core = GetModuleHandleW(L"vise_core.dll");
   auto vh = GetModuleHandleW(L"ViceHook.dll");
   auto get = sym<int (*)(void *, uint32_t)>(core, "vise_core_get_gameui_api");
@@ -653,14 +705,14 @@ extern "C" int bridge_init(const vise_host_api_v1 *host,
     app = nullptr;
     return r;
   }
-  note("[Flappy R12] phone renderer initialized");
+  note("[Flappy R13] phone renderer initialized");
   return VISE_OK;
 }
 extern "C" void bridge_stop(const vise_host_api_v1 *host) {
 
   host->unregister_tick(host->ctx, tick_id);
-
   std::lock_guard<std::mutex> lock(guard);
+  dualSense.stop();
   if (!app)
     return;
   close_app();
@@ -786,6 +838,7 @@ extern "C" void desktop() {
   ReleaseDC(window, dc);
   if (IsWindow(window))
     DestroyWindow(window);
+  dualSense.stop();
   app_free(a);
   audio_close();
   timeEndPeriod(1);

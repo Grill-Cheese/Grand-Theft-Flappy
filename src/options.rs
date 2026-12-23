@@ -1,4 +1,5 @@
 use crate::App;
+const PS: [&str; 6] = ["SQUARE", "R1", "L1", "TRI", "CROSS", "TOUCH"];
 const PADS: [&str; 5] = ["X", "RB", "LB", "Y", "A"];
 const CHOICES: &[u8] = b" BCEFGHIJKLMNOPQRTUVXYZ0123456789";
 const INK: [u8; 3] = [83, 56, 71];
@@ -17,6 +18,7 @@ enum Page {
 pub(crate) struct Options {
     key: u8,
     pad: u8,
+    ps_pad: u8,
     pub brightness: u8,
     mode: u8,
     hue: u8,
@@ -32,6 +34,7 @@ impl Default for Options {
         Self {
             key: 32,
             pad: 0,
+            ps_pad: 4,
             brightness: 100,
             mode: 0,
             hue: 0,
@@ -74,7 +77,10 @@ impl Options {
         }
     }
     pub fn changed(&self, prev: Self) -> bool {
-        self.key != prev.key || self.pad != prev.pad || self.capture != prev.capture
+        self.key != prev.key
+            || self.pad != prev.pad
+            || self.ps_pad != prev.ps_pad
+            || self.capture != prev.capture
     }
     pub fn load(path: &std::path::Path) -> Self {
         let mut o = Self::default();
@@ -88,7 +94,14 @@ impl Options {
         else {
             return o;
         };
-        let (key, pad) = match v.as_slice() {
+        let format = match v.as_slice() {
+            &[13, k, p, b, m, h, s, ps] if ps < 6 => {
+                o.ps_pad = ps;
+                vec![12, k, p, b, m, h, s]
+            }
+            _ => v,
+        };
+        let (key, pad) = match format.as_slice() {
             &[12, k, p, b, m, h, s] if (30..=100).contains(&b) && m < 3 && h < 24 && s < 3 => {
                 o.brightness = b;
                 o.mode = m;
@@ -113,8 +126,8 @@ impl Options {
         }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let data = format!(
-            "12 {} {} {} {} {} {}",
-            self.key, self.pad, self.brightness, self.mode, self.hue, self.style
+            "13 {} {} {} {} {} {} {}",
+            self.key, self.pad, self.brightness, self.mode, self.hue, self.style, self.ps_pad
         );
         if std::fs::write(&tmp, data).is_ok() {
             let _ = std::fs::rename(tmp, path);
@@ -141,7 +154,7 @@ pub(crate) unsafe extern "C" fn app_bindings(p: *const App) -> u64 {
     } else {
         2
     };
-    u64::from_le_bytes([o.key, capture, 0, 0, o.pad, 0, a.settings as u8, 0])
+    u64::from_le_bytes([o.key, capture, 0, 0, o.pad, o.ps_pad, a.settings as u8, 0])
 }
 impl App {
     pub fn option_path(&self) -> std::path::PathBuf {
@@ -154,6 +167,7 @@ impl App {
     pub fn navigate(&mut self, just: u32) -> bool {
         let click = (self.prior >> 16) & 255;
         let phone = self.screen.phone;
+        let ps = self.prior & 8 != 0;
         if !self.settings && !self.g.title && self.g.dead < self.g.finished() {
             return just & 16 == 0;
         }
@@ -165,7 +179,7 @@ impl App {
                 return true;
             }
             let key = (self.prior >> 25) as u8;
-            let buttons = (self.prior >> 10) & 31;
+            let buttons = (self.prior >> 10) & if ps { 63 } else { 31 };
             if !o.armed {
                 o.armed = key == 0 && buttons == 0 && self.prior & 129 == 0;
             } else if o.page == Page::Keyboard && CHOICES.contains(&key) {
@@ -173,7 +187,11 @@ impl App {
                 o.capture = false;
                 o.save(&path);
             } else if o.page == Page::Gamepad && buttons.count_ones() == 1 {
-                o.pad = buttons.trailing_zeros() as u8;
+                if ps {
+                    o.ps_pad = buttons.trailing_zeros() as u8;
+                } else {
+                    o.pad = buttons.trailing_zeros() as u8;
+                }
                 o.capture = false;
                 o.save(&path);
             }
@@ -289,6 +307,8 @@ impl App {
                 if row == 1 && select {
                     if o.page == Page::Keyboard {
                         o.key = 32
+                    } else if ps {
+                        o.ps_pad = 4;
                     } else {
                         o.pad = 0
                     }
@@ -297,7 +317,11 @@ impl App {
                     o.capture = true;
                     o.armed = false;
                 } else if row == 0 && dir != 0 && o.page == Page::Gamepad {
-                    o.pad = cycle(o.pad, dir, 5);
+                    if ps {
+                        o.ps_pad = cycle(o.ps_pad, dir, 6)
+                    } else {
+                        o.pad = cycle(o.pad, dir, 5);
+                    }
                     o.save(&path);
                 }
             }
@@ -305,6 +329,7 @@ impl App {
         true
     }
     pub fn paint_options(&mut self) {
+        let ps = self.prior & 8 != 0;
         let o = &self.options;
         let s = &mut self.screen;
         if !self.settings {
@@ -384,6 +409,7 @@ impl App {
                 _ if i == 1 => ("RESET", ">"),
                 _ if o.capture => ("FLAP", "PRESS"),
                 Page::Keyboard => ("FLAP", key.as_str()),
+                _ if ps => ("FLAP", PS[o.ps_pad as usize]),
                 _ => ("FLAP", PADS[o.pad as usize]),
             };
             s.label(
@@ -478,14 +504,26 @@ impl App {
                     if o.page == Page::Keyboard {
                         "SPACE / A TO Z EXCEPT WASD / 0 TO 9"
                     } else {
-                        "X / Y / A / LB / RB"
+                        if ps {
+                            "SQUARE TRI CROSS L1 R1 TOUCH"
+                        } else {
+                            "X / Y / A / LB / RB"
+                        }
                     },
                     INK,
                 );
                 tip = if o.capture {
-                    "BACK TO CANCEL"
+                    if ps && o.page == Page::Gamepad {
+                        "CIRCLE TO CANCEL"
+                    } else {
+                        "BACK TO CANCEL"
+                    }
                 } else {
-                    "SELECT TO CONFIRM"
+                    if ps && o.page == Page::Gamepad {
+                        "PS5 / CROSS TO CONFIRM"
+                    } else {
+                        "SELECT TO CONFIRM"
+                    }
                 };
             }
             _ => {}

@@ -2,7 +2,7 @@
 
 Play Flappy Bird on the **GTA VI phone** or as a **standalone Windows game**. Both run natively on PC. The offline builder uses your own Flappy Bird 1.3 APK.
 
-**[Download the Windows builder](https://github.com/Grill-Cheese/Grand-Theft-Flappy/releases/latest/download/Grand-Theft-Flappy-Windows-x64.zip)** · Windows 10/11 x64 · R12
+**[Download the Windows builder](https://github.com/Grill-Cheese/Grand-Theft-Flappy/releases/latest/download/Grand-Theft-Flappy-Windows-x64.zip)** · Windows 10/11 x64 · R13
 
 <p align="center">
   <img src="docs/screenshots/gta-title.png" height="290" alt="Flappy Bird on the GTA VI phone with Play selected">
@@ -24,14 +24,16 @@ Play Flappy Bird on the **GTA VI phone** or as a **standalone Windows game**. Bo
 
 ## Settings and controls
 
-Flap with **Space** or **X** by default. On the title or results screen, press **Right** to move the pulsing gold bar to the gear, then **Space / X** to open Settings. On Windows you can also click the gear.
+**PS5 DualSense** · Connect over Bluetooth or USB. **Cross** plays and confirms. **Circle** goes back. For touchpad flaps, open **Settings → Gamepad → Flap** and press Right once from Cross to select **Touch**. Tap the surface to flap, or click it if taps are unavailable. DualSense takes priority when connected. Xbox and PlayStation bindings save separately.
+
+Flap with **Space**, **Xbox X** or **PS5 Cross** by default. On the title or results screen, press **Right** to move the pulsing gold bar to the gear, then **Space / X / Cross** to open Settings. On Windows you can also click the gear.
 
 - **Keyboard / Gamepad** · Select **Flap**, release the button, then press the new key or button. You can also cycle gamepad buttons with Left / Right. WASD stays free for GTA.
 - **Bird Color** · Keep Random for the original colors, pick one of 24 hues with a live preview, or try Rainbow with Fade, Pulse or Flash.
 - **Volume** · A quieter default of 20 and five-point steps give you finer control at low levels.
 - **Bright** · Dim the GTA phone app from 100% to 30% while keeping the enhanced colors.
 
-Use the arrow keys, D-pad or left stick to navigate and adjust. Select **Done** to return. **Backspace / B** cancels a rebind or exits the phone app.
+Use the arrow keys, D-pad or left stick to navigate and adjust. Select **Done** to return. **Backspace / B / Circle** cancels a rebind or exits the phone app.
 
 ### Standalone Windows
 

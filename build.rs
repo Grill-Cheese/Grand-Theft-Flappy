@@ -12,9 +12,12 @@ fn main() {
         "xaudio2",
         "ole32",
         "winmm",
+        "hid",
+        "cfgmgr32",
     ] {
         println!("cargo:rustc-link-lib={lib}")
     }
     println!("cargo:rerun-if-changed=src/windows.cpp");
+    println!("cargo:rerun-if-changed=src/dualsense.hpp");
     println!("cargo:rerun-if-changed=sdk");
 }
