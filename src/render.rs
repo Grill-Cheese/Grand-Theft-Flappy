@@ -52,11 +52,107 @@ impl Screen {
                 ],
             );
         }
+        let mut atlas = decode(crate::resource(101)).2;
+        let [left, top, _, _] = rects["button_score"];
+        let pixel = |x: i32, y: i32| ((y * 1024 + x) * 4) as usize;
+        // Only replace the podium ink. Sample each scanline from the
+        // original face so the light/dark split passes through the gear.
+        for y in 12..46 {
+            let clean = pixel(left + 16, top + y);
+            for x in 28..90 {
+                let i = pixel(left + x, top + y);
+                atlas.copy_within(clean..clean + 4, i);
+            }
+        }
+        let gear = [
+            "......####......",
+            "..##..####..##..",
+            ".##############.",
+            ".##############.",
+            "..############..",
+            "..####....####..",
+            "#####......#####",
+            "#####......#####",
+            "#####......#####",
+            "#####......#####",
+            "..####....####..",
+            "..############..",
+            ".##############.",
+            ".##############.",
+            "..##..####..##..",
+            "......####......",
+        ];
+        for (y, row) in gear.iter().enumerate() {
+            for (x, c) in row.bytes().enumerate() {
+                if c == b'#' {
+                    for dy in 0..2 {
+                        let i = pixel(left + 42 + x as i32 * 2, top + 14 + y as i32 * 2 + dy);
+                        atlas[i..i + 8].copy_from_slice(&[252, 120, 88, 255, 252, 120, 88, 255]);
+                    }
+                }
+            }
+        }
+        // Preserve both ends of Rate at native size. Repeat a blank
+        // two-pixel column in between for the longest remapped hint.
+        let [u, v, w, h] = rects["button_rate"];
+        rects.insert("menu_hint", [698, 306, 186, h]);
+        for y in 0..h {
+            for x in 0..186 {
+                let col = if x < 20 {
+                    x
+                } else if x >= 166 {
+                    w - 186 + x
+                } else {
+                    18 + x % 2
+                };
+                let from = pixel(u + col, v + y);
+                let to = pixel(698 + x, 306 + y);
+                atlas.copy_within(from..from + 4, to);
+            }
+        }
+        // Extend only the blank middle of the APK score card. Keep the
+        // bevel, rounded corners, drop shadow and the original side pixels.
+        let [sx, sy, sw, sh] = rects["score_panel"];
+        rects.insert("settings_card", [698, 358, sw, 274]);
+        for y in 0..274 {
+            let row = if y < 18 {
+                y
+            } else if y >= 252 {
+                sh - 274 + y
+            } else {
+                14 + y % 2
+            };
+            let from = pixel(sx, sy + row);
+            let to = pixel(698, 358 + y);
+            atlas.copy_within(from..from + sw as usize * 4, to);
+        }
+        for (name, width, v0) in [("selection", 218, 820), ("done", 100, 874)] {
+            rects.insert(name, [698, v0, width, h]);
+            for y in 0..h {
+                for x in 0..width {
+                    let col = if x < 20 {
+                        x
+                    } else if x >= width - 20 {
+                        w - width + x
+                    } else {
+                        18 + x % 2
+                    };
+                    let from = pixel(u + col, v + y);
+                    let to = pixel(698 + x, v0 + y);
+                    atlas.copy_within(from..from + 4, to);
+                }
+            }
+        }
+        for (i, name) in ["SETTINGS", "KEYBOARD", "GAMEPAD"].into_iter().enumerate() {
+            let y = 642 + i as i32 * 56;
+            rects.insert(name, [698, y, 216, 52]);
+            crate::lettering::headline(&mut atlas, 698, y, name);
+        }
         Self {
             phone: false,
             quads: Vec::with_capacity(72),
             pixels: vec![0; 288 * 512 * 4],
-            atlas: decode(crate::resource(101)).2,
+            atlas,
             rects,
             record: false,
             log: String::new(),
@@ -103,10 +199,11 @@ impl Screen {
                 }
             }
         }
+        crate::lettering::pack(&mut sheet);
         self.atlas = sheet;
         self.atlas.as_ptr()
     }
-    fn sprite(&mut self, key: &str, x: i32, y: i32) {
+    pub(crate) fn sprite(&mut self, key: &str, x: i32, y: i32) {
         self.blit(key, x, y, 1., 0)
     }
     fn blit(&mut self, key: &str, x: i32, y: i32, alpha: f32, angle: i32) {
@@ -198,7 +295,7 @@ impl Screen {
             }
         }
     }
-    fn quad(
+    pub(crate) fn quad(
         &mut self,
         x: i32,
         y: i32,
@@ -314,7 +411,11 @@ impl Screen {
             self.sprite("button_play", 20, if g.pressed { 342 } else { 340 });
             self.sprite("button_score", 152, 340);
             if g.title {
-                self.sprite("button_rate", 107, 270)
+                if self.record {
+                    self.sprite("button_rate", 107, 270)
+                } else {
+                    self.sprite("menu_hint", 51, 270)
+                }
             }
         }
         if g.dead >= 94 && g.fade != 29 {

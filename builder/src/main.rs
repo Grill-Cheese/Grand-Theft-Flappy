@@ -167,7 +167,7 @@ fn locate(dir: &Path) -> Result<PathBuf> {
     Ok(p)
 }
 fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
-    println!("FLAPPY BIRD   /   Local builder R8   /   Windows x64\nUse your own APK 1.3 (4). No downloads, uploads, installation or admin rights.\nThis tool creates private files beside itself. It never runs Android code.\n");
+    println!("FLAPPY BIRD   /   Local builder R10   /   Windows x64\nUse your own APK 1.3 (4). No downloads, uploads, installation or admin rights.\nThis tool creates private files beside itself. It never runs Android code.\n");
     let base = env::current_exe()?.parent().unwrap().to_owned();
     let mut mode = 0;
     let mut apk = None;

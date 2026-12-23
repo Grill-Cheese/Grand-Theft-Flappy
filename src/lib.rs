@@ -1,4 +1,6 @@
 mod game;
+mod lettering;
+mod options;
 mod render;
 use game::Game;
 use render::Screen;
@@ -51,6 +53,7 @@ struct App {
     pending: bool,
     settings: bool,
     toast: i32,
+    options: options::Options,
 }
 impl App {
     fn new() -> Self {
@@ -83,6 +86,7 @@ impl App {
             iw,
             ih,
             volume,
+            options: options::Options::load(&path.with_file_name("desktop-controls.txt")),
             path,
             last: Instant::now(),
             remain: 0.,
@@ -134,6 +138,7 @@ impl App {
             if self.screen.phone {
                 self.refresh(true);
             }
+            self.options = options::Options::load(&self.option_path());
             self.last = now;
             self.remain = 0.;
             self.prior = keys;
@@ -145,32 +150,20 @@ impl App {
         let dt = now.duration_since(self.last).as_secs_f64().min(0.15);
         self.last = now;
         let just = keys & !self.prior;
+        let bindings_before = self.options;
         self.prior = keys;
-        if just & 8 != 0 {
-            self.settings = !self.settings;
-            self.pending = false
+        let was_menu = self.settings;
+        if !self.navigate(just) {
+            return false;
         }
-        if just & 16 != 0 {
-            if self.screen.phone {
-                return false;
-            }
-            if self.settings {
-                self.settings = false
-            } else {
-                return false;
-            }
+        // A held button can acquire a new action during a swap.
+        if self.options.changed(bindings_before) {
+            self.prior |= 15;
         }
-        if just & 6 != 0 {
-            self.volume = (self.volume + if just & 2 != 0 { 10 } else { -10 }).clamp(0, 100);
-            self.toast = 75;
-            unsafe { gain(self.volume as f32 / 100.) };
-            self.save(true);
-            if self.settings {
-                self.play(4)
-            }
-        }
-        if !self.settings {
-            self.pending |= just & 1 != 0;
+        if !self.settings && !was_menu {
+            self.pending |= just & 1 != 0
+                || ((self.g.title || self.g.dead >= self.g.finished())
+                    && (just & 128 != 0 || (just >> 16) & 255 == 10));
             self.remain += dt * 60.;
             while self.remain >= 1. {
                 self.remain -= 1.;
@@ -187,13 +180,13 @@ impl App {
                 }
             }
         }
-        self.screen.draw(&self.g);
-        if self.toast > 0 || self.settings {
+        if !self.settings {
+            self.screen.draw(&self.g);
+        }
+        self.paint_options();
+        if self.toast > 0 && !self.settings {
             let s = &mut self.screen;
-            if self.settings {
-                s.fill(0, 0, 288, 512, [8, 22, 35], 0.53)
-            }
-            let y = if self.settings { 230 } else { 28 };
+            let y = 28;
             s.fill(34, y, 220, 52, [32, 38, 42], 0.94);
             s.fill(37, y + 3, 214, 46, [240, 221, 144], 1.);
             s.fill(48, y + 21, 7, 10, [72, 58, 50], 1.);
@@ -249,7 +242,15 @@ unsafe extern "C" fn app_step(p: *mut App, keys: u32, restart: i32) -> *const u8
 unsafe extern "C" fn phone_atlas(p: *mut App) -> *const u8 {
     let a = &mut *p;
     a.screen.phone = true;
+    a.options = options::Options::load(&a.option_path());
     a.screen.prepare_phone_atlas()
+}
+#[no_mangle]
+unsafe extern "C" fn corrected_atlas(p: *mut App, out: *mut u8) {
+    let a = &*p;
+    let buf = std::slice::from_raw_parts_mut(out, 2048 * 2048 * 4);
+    buf.copy_from_slice(&a.screen.atlas);
+    lettering::compensate(buf);
 }
 #[no_mangle]
 unsafe extern "C" fn phone_draws(p: *mut App, count: *mut u32) -> *const render::Quad {
