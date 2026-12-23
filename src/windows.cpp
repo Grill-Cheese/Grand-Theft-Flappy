@@ -1,3 +1,4 @@
+#include <string_view>
 #define NOMINMAX
 #include "game_ui.hpp"
 #include <algorithm>
@@ -72,17 +73,22 @@ static bool focused() {
   return pid == GetCurrentProcessId();
 }
 extern "C" uint64_t app_bindings(void *);
-extern "C" void corrected_atlas(void *, uint8_t *);
 static unsigned click;
 static uint64_t layout;
+static constexpr WORD pads[] = {XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+                                XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_Y,
+                                XINPUT_GAMEPAD_A};
+static WORD boundPad() { return pads[(layout >> 32) & 15]; }
 static unsigned padKeys(WORD b) {
-  const WORD pads[] = {XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_RIGHT_SHOULDER,
-                       XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_Y,
-                       XINPUT_GAMEPAD_A};
   unsigned mask = (b & XINPUT_GAMEPAD_B) ? 16 : 0;
-  for (int i = 0; i < 4; ++i)
-    if (b & pads[(layout >> (32 + 4 * i)) & 15])
-      mask |= 1u << i;
+  if (b & boundPad())
+    mask |= 1;
+  if (b & XINPUT_GAMEPAD_X)
+    mask |= 128;
+  if (((layout >> 8) & 255) == 2)
+    for (int i = 0; i < 5; i++)
+      if (b & pads[i])
+        mask |= 1u << (10 + i);
   if (b & XINPUT_GAMEPAD_DPAD_LEFT)
     mask |= 32;
   if (b & XINPUT_GAMEPAD_DPAD_RIGHT)
@@ -120,13 +126,17 @@ static unsigned keys(bool phone = false) {
   auto b = st.Gamepad.wButtons;
   auto k = [](int code) { return (GetAsyncKeyState(code) & 0x8000) != 0; };
   unsigned m = padKeys(b) | menuStick(st.Gamepad.sThumbLX, st.Gamepad.sThumbLY);
-  for (int i = 0; i < 4; ++i)
-    if (k((layout >> (8 * i)) & 255))
-      m |= 1u << i;
-  if (k(VK_OEM_PLUS))
-    m |= 2;
-  if (k(VK_OEM_MINUS))
-    m |= 4;
+  if (k(layout & 255))
+    m |= 1;
+  if (k(VK_SPACE))
+    m |= 128;
+  if (((layout >> 8) & 255) == 1) {
+    for (char key : std::string_view(" BCEFGHIJKLMNOPQRTUVXYZ0123456789"))
+      if (k(key)) {
+        m |= unsigned(key) << 25;
+        break;
+      }
+  }
   if (k(VK_BACK) || (!phone && k(VK_ESCAPE)))
     m |= 16;
   if (k(VK_LEFT))
@@ -156,10 +166,9 @@ static vise_gameui_api_v1 ui{};
 static vise_handle_t tick_id{};
 static const vise_host_api_v1 *api;
 static void *app;
-static uint64_t icon, atlas, adjusted;
-static bool attempted;
-static constexpr auto atlasName = "flappy_r9_original";
-static bool correctedMode() { return (app_bindings(app) >> 56) != 0; }
+static uint64_t icon, atlas;
+
+static constexpr auto atlasName = "flappy_r9_color";
 
 static uint32_t tile;
 static bool active;
@@ -268,7 +277,7 @@ struct Display {
     char buf[220];
     std::snprintf(
         buf, sizeof buf,
-        "[Flappy R10] %s home=%u private=%u slot=%u frames=%u confirmed=%d",
+        "[Flappy R12] %s home=%u private=%u slot=%u frames=%u confirmed=%d",
         event, original, own, v, frames, int(confirmed));
     note(buf);
   }
@@ -276,7 +285,7 @@ struct Display {
     phone = e;
     uint32_t ready = 0;
     if (!query(hasSprite, {atlas, joaat(atlasName)}, ready) || !ready) {
-      note("[Flappy R10] atlas unavailable");
+      note("[Flappy R12] atlas unavailable");
       return false;
     }
     if (!read(original) || int32_t(original) <= 0) {
@@ -401,26 +410,8 @@ static bool pendingLaunch;
 static bool draw(uint32_t id) {
   uint32_t count = 0;
   const Quad *batch = phone_draws(app, &count);
-  const bool gta = correctedMode();
-  if (gta && !attempted) {
-    attempted = true;
-    std::vector<uint8_t> rgba(16777216);
-    corrected_atlas(app, rgba.data());
-    uint32_t ready = 0;
-    if (ui.picture_rgba(ui.ctx, "flappy_r9_color", 2048, 2048, rgba.data(),
-                        rgba.size(), &adjusted) != VISE_OK ||
-        !adjusted ||
-        !query(hasSprite, {adjusted, joaat("flappy_r9_color")}, ready) ||
-        !ready) {
-      if (adjusted && ui.picture_release)
-        ui.picture_release(ui.ctx, adjusted);
-      adjusted = 0;
-      note("[Flappy R10] using original colors, adjusted texture unavailable");
-    }
-  }
-  const bool useAdjusted = gta && adjusted;
-  const auto texture = useAdjusted ? adjusted : atlas;
-  const auto name = joaat(useAdjusted ? "flappy_r9_color" : atlasName);
+  const auto texture = atlas;
+  const auto name = joaat(atlasName);
   uint32_t previous = 0;
   if (!id || !atlas || !count || count > 220 ||
       !query(0x92C93F43E72CA7D7ULL, {}, previous) || previous == id ||
@@ -471,17 +462,18 @@ static unsigned sdlKeys() {
 static void shield(unsigned input = 0) {
   constexpr uint32_t padNavigation = 2; // VH_BLOCK_PAD_NAV only
   block(padNavigation);
-  for (int key : {VK_BACK, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN,
-                  VK_OEM_PLUS, VK_OEM_MINUS})
+  for (int key : {VK_BACK, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN})
     blockKey(key);
-  for (int i = 0; i < 4; ++i)
-    blockKey((layout >> (8 * i)) & 255);
+  blockKey(VK_SPACE);
+  if ((layout & 255) != VK_SPACE)
+    blockKey(layout & 255);
+  if (input >> 25)
+    blockKey(input >> 25);
   auto suppress =
       sym<void(WINAPI *)(WORD)>(GetModuleHandleW(L"xinput1_4.dll"),
                                 "vise_xinput_set_compat_suppress_mask");
   if (suppress)
-    suppress(0xF30F); // face, D-pad, shoulders. Both sticks and triggers pass
-                      // through.
+    suppress(0xF00F | boundPad() | ((((layout >> 8) & 255) == 2) ? 0x300 : 0));
   // The phone uses game menu, script pad and frontend actions. Suppress
   // those even if another input layer maps a second key to Select.
   static constexpr uint32_t actions[] = {
@@ -493,11 +485,13 @@ static void shield(unsigned input = 0) {
       0x4CF871D0, // phone
       0xD9D0E1C0, // jump (Space)
       0x65D24C98, // vehicle handbrake (Space)
-      0x7F8D09B8, // camera switch (V)
+
   };
   for (auto h : actions)
     call(disable, {0, h, 0});
-  if (input & 8) { // Avoid exiting the car while toggling volume on Y.
+  if ((layout & 255) == 'V' || (input >> 25) == 'V')
+    call(disable, {0, 0x7F8D09B8, 0});
+  if ((input & (1u << 13)) || ((input & 1) && boundPad() == XINPUT_GAMEPAD_Y)) {
     call(disable, {0, 0xFEFAB9B4, 0});
     call(disable, {0, 0xCEFD9220, 0});
   }
@@ -514,7 +508,7 @@ static void close_app() {
   ui.phone_overlay_set(ui.ctx, tile, 0, nullptr);
 
   mute_all();
-  note("[Flappy R10] returned phone controls");
+  note("[Flappy R12] returned phone controls");
 }
 
 static void tick(void *, double) {
@@ -570,7 +564,7 @@ static void tick(void *, double) {
   if (!active && pendingLaunch) {
     if (GetTickCount64() >= deadline) {
       pendingLaunch = false;
-      note("[Flappy R10] no ready handset before launch deadline");
+      note("[Flappy R12] no ready handset before launch deadline");
       return;
     }
     if (display.own)
@@ -587,7 +581,7 @@ static void tick(void *, double) {
         ui.picture_rgba(ui.ctx, atlasName, 2048, 2048, phone_atlas(app),
                         16777216, &atlas) != VISE_OK) {
       atlas = 0;
-      note("[Flappy R10] atlas upload refused");
+      note("[Flappy R12] atlas upload refused");
       return;
     }
     if (!display.prepare(e))
@@ -622,7 +616,7 @@ static void tick(void *, double) {
     return;
   }
   if (!draw(display.own)) {
-    note("[Flappy R10] drawing failed");
+    note("[Flappy R12] drawing failed");
     close_app();
     return;
   }
@@ -635,7 +629,7 @@ extern "C" int bridge_init(const vise_host_api_v1 *host,
       !host->unregister_tick || !host->invoke_native)
     return VISE_ERR_ABI_MISMATCH;
   *info = {sizeof(*info),       VISE_ABI_MAJOR, VISE_ABI_MINOR,
-           {"Flappy Bird", 11}, {"0.10.0", 6},  {"Private port", 12}};
+           {"Flappy Bird", 11}, {"0.12.0", 6},  {"Private port", 12}};
   auto core = GetModuleHandleW(L"vise_core.dll");
   auto vh = GetModuleHandleW(L"ViceHook.dll");
   auto get = sym<int (*)(void *, uint32_t)>(core, "vise_core_get_gameui_api");
@@ -659,7 +653,7 @@ extern "C" int bridge_init(const vise_host_api_v1 *host,
     app = nullptr;
     return r;
   }
-  note("[Flappy R10] phone renderer initialized");
+  note("[Flappy R12] phone renderer initialized");
   return VISE_OK;
 }
 extern "C" void bridge_stop(const vise_host_api_v1 *host) {
@@ -678,14 +672,13 @@ extern "C" void bridge_stop(const vise_host_api_v1 *host) {
   if (ui.picture_release) {
     if (icon)
       ui.picture_release(ui.ctx, icon);
-    if (adjusted)
-      ui.picture_release(ui.ctx, adjusted);
+
     if (atlas)
       ui.picture_release(ui.ctx, atlas);
   }
   tile = 0;
-  icon = atlas = adjusted = 0;
-  attempted = false;
+  icon = atlas = 0;
+
   audio_close();
   app_free(app);
   app = nullptr;
@@ -698,12 +691,10 @@ static LRESULT CALLBACK wnd(HWND w, UINT m, WPARAM a, LPARAM b) {
     if (r.right && r.bottom) {
       int x = LOWORD(b) * 288 / r.right, y = HIWORD(b) * 512 / r.bottom;
       if ((layout >> 48) & 1) {
-        if (x >= 30 && x < 258 && y >= 146 && y < 386)
-          click = ((y - 140) << 16) | (x < 193 ? 1 << 24 : 0);
+        if (x >= 30 && x < 258 && y >= 94 && y < 386)
+          click = ((y - 90) << 16) | (x < 193 ? 1 << 24 : 0);
       } else if (y >= 340 && y <= 404)
         click = (x >= 144 ? 1 : 10) << 16;
-      else if (x >= 57 && x < 231 && y >= 272 && y < 308)
-        click = 1 << 16;
     }
   }
   if (m == WM_DESTROY) {

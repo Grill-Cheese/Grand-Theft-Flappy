@@ -47,12 +47,12 @@ struct App {
     ih: u32,
     volume: i32,
     path: PathBuf,
+    clock: f32,
     last: Instant,
     remain: f64,
     prior: u32,
     pending: bool,
     settings: bool,
-    toast: i32,
     options: options::Options,
 }
 impl App {
@@ -72,7 +72,7 @@ impl App {
         let volume = parts
             .next()
             .and_then(|v| v.parse::<i32>().ok())
-            .unwrap_or(70)
+            .unwrap_or(20)
             .clamp(0, 100);
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -88,12 +88,12 @@ impl App {
             volume,
             options: options::Options::load(&path.with_file_name("desktop-controls.txt")),
             path,
+            clock: 0.,
             last: Instant::now(),
             remain: 0.,
             prior: 0,
             pending: false,
             settings: false,
-            toast: 0,
         }
     }
     fn refresh(&mut self, volume: bool) {
@@ -119,17 +119,14 @@ impl App {
             let _ = std::fs::rename(&temp, &self.path);
         }
     }
+    // XAudio2 takes a linear amplitude. Give quiet levels more slider travel.
+    fn audio_gain(&self) -> f32 {
+        (self.volume as f32 / 100.).powi(2)
+    }
     fn play(&self, i: usize) {
         if self.volume > 0 {
             let s = resource(104 + i as u16);
-            unsafe {
-                sound(
-                    i as i32,
-                    s.as_ptr(),
-                    s.len() as u32,
-                    self.volume as f32 / 100.,
-                )
-            }
+            unsafe { sound(i as i32, s.as_ptr(), s.len() as u32, self.audio_gain()) }
         }
     }
     fn step(&mut self, keys: u32, restart: bool) -> bool {
@@ -144,11 +141,11 @@ impl App {
             self.prior = keys;
             self.pending = false;
             self.settings = false;
-            self.toast = 0;
             self.g.reset(true)
         }
         let dt = now.duration_since(self.last).as_secs_f64().min(0.15);
         self.last = now;
+        self.clock = (self.clock + dt as f32) % 360.;
         let just = keys & !self.prior;
         let bindings_before = self.options;
         self.prior = keys;
@@ -158,7 +155,7 @@ impl App {
         }
         // A held button can acquire a new action during a swap.
         if self.options.changed(bindings_before) {
-            self.prior |= 15;
+            self.prior |= 1 | 128;
         }
         if !self.settings && !was_menu {
             self.pending |= just & 1 != 0
@@ -167,7 +164,6 @@ impl App {
             self.remain += dt * 60.;
             while self.remain >= 1. {
                 self.remain -= 1.;
-                self.toast = (self.toast - 1).max(0);
                 let old = self.g.best;
                 self.g.tick(std::mem::take(&mut self.pending));
                 for i in 0..5 {
@@ -180,34 +176,17 @@ impl App {
                 }
             }
         }
+        self.screen.tint = self.options.tint(self.clock);
         if !self.settings {
             self.screen.draw(&self.g);
         }
         self.paint_options();
-        if self.toast > 0 && !self.settings {
-            let s = &mut self.screen;
-            let y = 28;
-            s.fill(34, y, 220, 52, [32, 38, 42], 0.94);
-            s.fill(37, y + 3, 214, 46, [240, 221, 144], 1.);
-            s.fill(48, y + 21, 7, 10, [72, 58, 50], 1.);
-            for i in 0..6 {
-                s.fill(54 + i, y + 20 - i, 1, 12 + 2 * i, [72, 58, 50], 1.)
+        if self.screen.phone && self.options.brightness < 100 {
+            for q in &mut self.screen.quads {
+                for c in &mut q.color[..3] {
+                    *c = (*c as u16 * self.options.brightness as u16 / 100) as u8;
+                }
             }
-            for i in 0..10 {
-                s.fill(
-                    71 + i * 11,
-                    y + 15,
-                    8,
-                    22,
-                    if i * 10 < self.volume {
-                        [78, 163, 50]
-                    } else {
-                        [180, 151, 102]
-                    },
-                    1.,
-                )
-            }
-            s.digits(self.volume, 239, y + 16);
         }
         true
     }
@@ -243,14 +222,12 @@ unsafe extern "C" fn phone_atlas(p: *mut App) -> *const u8 {
     let a = &mut *p;
     a.screen.phone = true;
     a.options = options::Options::load(&a.option_path());
-    a.screen.prepare_phone_atlas()
-}
-#[no_mangle]
-unsafe extern "C" fn corrected_atlas(p: *mut App, out: *mut u8) {
-    let a = &*p;
-    let buf = std::slice::from_raw_parts_mut(out, 2048 * 2048 * 4);
-    buf.copy_from_slice(&a.screen.atlas);
-    lettering::compensate(buf);
+    let fresh = a.screen.atlas.len() == 1024 * 1024 * 4;
+    a.screen.prepare_phone_atlas();
+    if fresh {
+        lettering::compensate(&mut a.screen.atlas);
+    }
+    a.screen.atlas.as_ptr()
 }
 #[no_mangle]
 unsafe extern "C" fn phone_draws(p: *mut App, count: *mut u32) -> *const render::Quad {

@@ -18,6 +18,7 @@ pub struct Quad {
     pub color: [u8; 4],
 }
 pub struct Screen {
+    pub tint: Option<[u8; 3]>,
     pub phone: bool,
     pub quads: Vec<Quad>,
     pub pixels: Vec<u8>,
@@ -92,38 +93,21 @@ impl Screen {
                 }
             }
         }
-        // Preserve both ends of Rate at native size. Repeat a blank
-        // two-pixel column in between for the longest remapped hint.
         let [u, v, w, h] = rects["button_rate"];
-        rects.insert("menu_hint", [698, 306, 186, h]);
-        for y in 0..h {
-            for x in 0..186 {
-                let col = if x < 20 {
-                    x
-                } else if x >= 166 {
-                    w - 186 + x
-                } else {
-                    18 + x % 2
-                };
-                let from = pixel(u + col, v + y);
-                let to = pixel(698 + x, 306 + y);
-                atlas.copy_within(from..from + 4, to);
-            }
-        }
         // Extend only the blank middle of the APK score card. Keep the
         // bevel, rounded corners, drop shadow and the original side pixels.
         let [sx, sy, sw, sh] = rects["score_panel"];
-        rects.insert("settings_card", [698, 358, sw, 274]);
-        for y in 0..274 {
+        rects.insert("settings_card", [698, 306, sw, 326]);
+        for y in 0..326 {
             let row = if y < 18 {
                 y
-            } else if y >= 252 {
-                sh - 274 + y
+            } else if y >= 304 {
+                sh - 326 + y
             } else {
                 14 + y % 2
             };
             let from = pixel(sx, sy + row);
-            let to = pixel(698, 358 + y);
+            let to = pixel(698, 306 + y);
             atlas.copy_within(from..from + sw as usize * 4, to);
         }
         for (name, width, v0) in [("selection", 218, 820), ("done", 100, 874)] {
@@ -148,7 +132,10 @@ impl Screen {
             rects.insert(name, [698, y, 216, 52]);
             crate::lettering::headline(&mut atlas, 698, y, name);
         }
+        rects.insert("BIRD", [698, 928, 216, 52]);
+        crate::lettering::headline(&mut atlas, 698, 928, "BIRD");
         Self {
+            tint: None,
             phone: false,
             quads: Vec::with_capacity(72),
             pixels: vec![0; 288 * 512 * 4],
@@ -167,6 +154,27 @@ impl Screen {
             (quadrant % 2) * 1024 + (index % 21) * 48,
             (quadrant / 2) * 1024 + (index / 21) * 48,
         )
+    }
+    // 333 masks in the free bands below the pre-rotated sprites.
+    // Leave the bottom-left lettering strip (y=1900) untouched.
+    fn mask(frame: i32, angle: i32) -> (i32, i32) {
+        let n = frame * 111 + angle + 20;
+        let (x, y, i) = if n < 150 {
+            (1024, 768, n)
+        } else if n < 300 {
+            (1024, 1792, n - 150)
+        } else {
+            (0, 1792, n - 300)
+        };
+        (x + i % 25 * 40, y + i / 25 * 40)
+    }
+    fn feather(c: &[u8]) -> Option<u8> {
+        match c {
+            [250, 215, 140, 255] => Some(255),
+            [248, 183, 51, 255] => Some(231),
+            [224, 128, 44, 255] => Some(177),
+            _ => None,
+        }
     }
     pub fn prepare_phone_atlas(&mut self) -> *const u8 {
         if self.atlas.len() == 2048 * 2048 * 4 {
@@ -193,7 +201,16 @@ impl Screen {
                             }
                             let src = (((v + b) * 1024 + u + a) * 4) as usize;
                             let dst = (((top + y) * 2048 + left + x) * 4) as usize;
-                            sheet[dst..dst + 4].copy_from_slice(&self.atlas[src..src + 4]);
+                            let c = &self.atlas[src..src + 4];
+                            sheet[dst..dst + 4].copy_from_slice(c);
+                            if color == 0 {
+                                if let Some(l) = Self::feather(c) {
+                                    assert!((4..44).contains(&x) && (4..44).contains(&y));
+                                    let (mx, my) = Self::mask(frame, angle);
+                                    let i = (((my + y - 4) * 2048 + mx + x - 4) * 4) as usize;
+                                    sheet[i..i + 4].copy_from_slice(&[l, l, l, 255]);
+                                }
+                            }
                         }
                     }
                 }
@@ -210,6 +227,7 @@ impl Screen {
         if alpha <= 0. {
             return;
         }
+        let tint = self.tint.filter(|_| key.starts_with("bird0_"));
         let [u, v, w, h] = self.rects[key];
         let full = key == "white" || key == "black";
         if self.record {
@@ -259,6 +277,20 @@ impl Screen {
                         ((v + h) as f32 - 0.5) / 2048.,
                     ],
                 );
+                if let Some(rgb) = tint {
+                    let (mx, my) = Self::mask((key.as_bytes()[6] - b'0') as i32, angle);
+                    let uv = |v: i32| (v as f32 + 0.5) / 2048.;
+                    self.quad(
+                        x + 4,
+                        y + 4,
+                        40,
+                        40,
+                        rgb,
+                        alpha,
+                        0,
+                        [uv(mx), uv(my), uv(mx + 39), uv(my + 39)],
+                    );
+                }
             }
             return;
         }
@@ -286,6 +318,14 @@ impl Screen {
                 }
                 let j = ((v + b) * 4096 + (u + a) * 4) as usize;
                 let c = &self.atlas[j..j + 4];
+                let mut colored = [255; 4];
+                let c = if let Some((rgb, l)) = tint.and_then(|t| Self::feather(c).map(|l| (t, l)))
+                {
+                    colored[..3].copy_from_slice(&rgb.map(|v| (v as u16 * l as u16 / 255) as u8));
+                    &colored[..]
+                } else {
+                    c
+                };
                 let i = (yy * 1152 + xx * 4) as usize;
                 blend(
                     &mut self.pixels[i..i + 4],
@@ -389,7 +429,15 @@ impl Screen {
         };
         let (x, y) = if g.title { (120, 204) } else { (66, g.y - 14) };
         self.blit(
-            &format!("bird{}_{}", g.color.max(0), g.frame()),
+            &format!(
+                "bird{}_{}",
+                if self.tint.is_some() {
+                    0
+                } else {
+                    g.color.max(0)
+                },
+                g.frame()
+            ),
             x,
             y + bob,
             1.,
@@ -410,12 +458,8 @@ impl Screen {
         if g.title || g.dead >= g.finished() {
             self.sprite("button_play", 20, if g.pressed { 342 } else { 340 });
             self.sprite("button_score", 152, 340);
-            if g.title {
-                if self.record {
-                    self.sprite("button_rate", 107, 270)
-                } else {
-                    self.sprite("menu_hint", 51, 270)
-                }
+            if g.title && self.record {
+                self.sprite("button_rate", 107, 270);
             }
         }
         if g.dead >= 94 && g.fade != 29 {

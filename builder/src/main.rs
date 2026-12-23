@@ -167,7 +167,7 @@ fn locate(dir: &Path) -> Result<PathBuf> {
     Ok(p)
 }
 fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
-    println!("FLAPPY BIRD   /   Local builder R10   /   Windows x64\nUse your own APK 1.3 (4). No downloads, uploads, installation or admin rights.\nThis tool creates private files beside itself. It never runs Android code.\n");
+    println!("FLAPPY BIRD   /   Local builder R12   /   Windows x64\nUse your own APK 1.3 (4). No downloads, uploads, installation or admin rights.\nThis tool creates private files beside itself. It never runs Android code.\n");
     let base = env::current_exe()?.parent().unwrap().to_owned();
     let mut mode = 0;
     let mut apk = None;
@@ -229,7 +229,7 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     if mode & 2 != 0 {
         println!("PC: Double-click FlappyBird.exe. No GTA or VISE required.");
     }
-    println!("Space / X plays. Up / Down changes volume. Backspace / B exits the app.");
+    println!("Space / X plays by default. Select the gear for settings. Backspace / B exits the app.");
     Ok(())
 }
 fn main() {

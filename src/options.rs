@@ -1,69 +1,109 @@
 use crate::App;
-
 const PADS: [&str; 5] = ["X", "RB", "LB", "Y", "A"];
-const LABELS: [&str; 4] = ["FLAP", "LOUDER", "QUIETER", "MENU"];
-const DEFAULT_KEYS: [u8; 4] = [32, 38, 40, 86];
-const DEFAULT_PAD: [u8; 4] = [0, 1, 2, 3];
 const CHOICES: &[u8] = b" BCEFGHIJKLMNOPQRTUVXYZ0123456789";
-fn allowed(action: usize, v: u8) -> bool {
-    CHOICES.contains(&v) || (action == 1 && v == 38) || (action == 2 && v == 40)
-}
-fn keyname(v: u8) -> String {
-    match v {
-        32 => "SPACE".into(),
-        38 => "UP".into(),
-        40 => "DOWN".into(),
-        _ => (v as char).to_string(),
-    }
+const INK: [u8; 3] = [83, 56, 71];
+const GREEN: [u8; 3] = [0, 158, 65];
+const ORANGE: [u8; 3] = [210, 82, 27];
+const MODES: [&str; 3] = ["RANDOM", "CUSTOM", "RAINBOW"];
+const STYLES: [&str; 3] = ["FADE", "PULSE", "FLASH"];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Main,
+    Keyboard,
+    Gamepad,
+    Bird,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
-    pub gta: bool,
-    keys: [u8; 4],
-    pad: [u8; 4],
-    page: u8,
+    key: u8,
+    pad: u8,
+    pub brightness: u8,
+    mode: u8,
+    hue: u8,
+    style: u8,
+    page: Page,
     row: usize,
-    pub focus: bool,
+    focus: bool,
+    capture: bool,
+    armed: bool,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
-            gta: true,
-            keys: DEFAULT_KEYS,
-            pad: DEFAULT_PAD,
-            page: 0,
+            key: 32,
+            pad: 0,
+            brightness: 100,
+            mode: 0,
+            hue: 0,
+            style: 0,
+            page: Page::Main,
             row: 0,
             focus: false,
+            capture: false,
+            armed: false,
         }
     }
 }
+fn hue(t: f32) -> [u8; 3] {
+    let h = t.rem_euclid(1.) * 6.;
+    let up = (48. + 207. * h.fract()) as u8;
+    let down = 255 - (up - 48);
+    match h as i32 {
+        0 => [255, up, 48],
+        1 => [down, 255, 48],
+        2 => [48, 255, up],
+        3 => [48, down, 255],
+        4 => [up, 48, 255],
+        _ => [255, 48, down],
+    }
+}
+fn cycle(v: u8, dir: i32, n: i32) -> u8 {
+    (v as i32 + dir).rem_euclid(n) as u8
+}
 impl Options {
+    pub fn tint(&self, t: f32) -> Option<[u8; 3]> {
+        match self.mode {
+            0 => None,
+            1 => Some(hue(self.hue as f32 / 24.)),
+            _ => Some(match self.style {
+                1 => hue(t / 6.)
+                    .map(|v| (v as f32 * (0.78 + 0.22 * (t * std::f32::consts::TAU).cos())) as u8),
+                2 => hue((t * 2.).floor() / 6.),
+                _ => hue(t / 6.),
+            }),
+        }
+    }
     pub fn changed(&self, prev: Self) -> bool {
-        self.keys != prev.keys || self.pad != prev.pad
+        self.key != prev.key || self.pad != prev.pad || self.capture != prev.capture
     }
     pub fn load(path: &std::path::Path) -> Self {
         let mut o = Self::default();
-        if let Ok(data) = std::fs::read_to_string(path) {
-            let Ok(v) = data
-                .split_whitespace()
-                .map(str::parse::<u8>)
-                .collect::<Result<Vec<_>, _>>()
-            else {
-                return o;
-            };
-            if v.len() == 9
-                && v[0] <= 1
-                && (0..4).all(|i| {
-                    allowed(i, v[i + 1])
-                        && v[i + 5] < 5
-                        && !v[1..1 + i].contains(&v[i + 1])
-                        && !v[5..5 + i].contains(&v[i + 5])
-                })
-            {
-                o.gta = v[0] != 0;
-                o.keys.copy_from_slice(&v[1..5]);
-                o.pad.copy_from_slice(&v[5..9]);
+        let Ok(data) = std::fs::read_to_string(path) else {
+            return o;
+        };
+        let Ok(v) = data
+            .split_whitespace()
+            .map(str::parse::<u8>)
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return o;
+        };
+        let (key, pad) = match v.as_slice() {
+            &[12, k, p, b, m, h, s] if (30..=100).contains(&b) && m < 3 && h < 24 && s < 3 => {
+                o.brightness = b;
+                o.mode = m;
+                o.hue = h;
+                o.style = s;
+                (k, p)
             }
+            &[_, k, _, p, _] | &[_, k, _, _, _, p, _, _, _] => (k, p),
+            _ => return o,
+        };
+        if CHOICES.contains(&key) {
+            o.key = key
+        }
+        if pad < 5 {
+            o.pad = pad
         }
         o
     }
@@ -72,38 +112,21 @@ impl Options {
             let _ = std::fs::create_dir_all(dir);
         }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let data = std::iter::once(self.gta as u8)
-            .chain(self.keys)
-            .chain(self.pad)
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let data = format!(
+            "12 {} {} {} {} {} {}",
+            self.key, self.pad, self.brightness, self.mode, self.hue, self.style
+        );
         if std::fs::write(&tmp, data).is_ok() {
             let _ = std::fs::rename(tmp, path);
         }
     }
-    fn change(&mut self, dir: i32) {
-        let r = self.row;
-        if self.page == 1 {
-            let mut choices = CHOICES.to_vec();
-            if r == 1 || r == 2 {
-                choices.push(DEFAULT_KEYS[r]);
-            }
-            let mut i = choices.iter().position(|&k| k == self.keys[r]).unwrap();
-            loop {
-                i = (i as i32 + dir).rem_euclid(choices.len() as i32) as usize;
-                if !self.keys.contains(&choices[i]) {
-                    self.keys[r] = choices[i];
-                    break;
-                }
-            }
-        } else {
-            let next = (self.pad[r] as i32 + dir).rem_euclid(5) as u8;
-            if let Some(i) = self.pad.iter().position(|&k| k == next) {
-                self.pad.swap(r, i)
-            } else {
-                self.pad[r] = next;
-            }
+    fn rows(&self, phone: bool) -> &'static [i32] {
+        match self.page {
+            Page::Main if phone => &[100, 164, 228, 268, 308, 350],
+            Page::Main => &[118, 198, 248, 298, 350],
+            Page::Bird if self.mode == 0 => &[202, 350],
+            Page::Bird => &[202, 252, 350],
+            _ => &[148, 244, 350],
         }
     }
 }
@@ -111,16 +134,14 @@ impl Options {
 pub(crate) unsafe extern "C" fn app_bindings(p: *const App) -> u64 {
     let a = &*p;
     let o = &a.options;
-    u64::from_le_bytes([
-        o.keys[0],
-        o.keys[1],
-        o.keys[2],
-        o.keys[3],
-        o.pad[0] | o.pad[1] << 4,
-        o.pad[2] | o.pad[3] << 4,
-        a.settings as u8,
-        o.gta as u8,
-    ])
+    let capture = if !o.capture {
+        0
+    } else if o.page == Page::Keyboard {
+        1
+    } else {
+        2
+    };
+    u64::from_le_bytes([o.key, capture, 0, 0, o.pad, 0, a.settings as u8, 0])
 }
 impl App {
     pub fn option_path(&self) -> std::path::PathBuf {
@@ -130,166 +151,185 @@ impl App {
             "desktop-controls.txt"
         })
     }
-    fn menu_count(&self) -> usize {
-        if self.options.page != 0 {
-            6
-        } else if self.screen.phone {
-            5
-        } else {
-            4
-        }
-    }
-    fn change_volume(&mut self, dir: i32) {
-        self.volume = (self.volume + dir * 10).clamp(0, 100);
-        self.toast = 75;
-        unsafe { crate::gain(self.volume as f32 / 100.) };
-        self.save(true);
-        if self.settings {
-            self.play(4)
-        }
-    }
-    fn row_y(&self, i: usize) -> i32 {
-        if self.options.page != 0 {
-            150 + i as i32 * 40
-        } else if self.screen.phone {
-            [150, 230, 270, 310, 350][i]
-        } else {
-            [166, 246, 290, 350][i]
-        }
-    }
     pub fn navigate(&mut self, just: u32) -> bool {
-        let click = (just >> 16) & 255;
-        let home = self.g.title || self.g.dead >= self.g.finished();
+        let click = (self.prior >> 16) & 255;
+        let phone = self.screen.phone;
+        if !self.settings && !self.g.title && self.g.dead < self.g.finished() {
+            return just & 16 == 0;
+        }
+        let path = self.option_path();
+        let o = &mut self.options;
+        if o.capture {
+            if just & (16 | 256 | 512) != 0 {
+                o.capture = false;
+                return true;
+            }
+            let key = (self.prior >> 25) as u8;
+            let buttons = (self.prior >> 10) & 31;
+            if !o.armed {
+                o.armed = key == 0 && buttons == 0 && self.prior & 129 == 0;
+            } else if o.page == Page::Keyboard && CHOICES.contains(&key) {
+                o.key = key;
+                o.capture = false;
+                o.save(&path);
+            } else if o.page == Page::Gamepad && buttons.count_ones() == 1 {
+                o.pad = buttons.trailing_zeros() as u8;
+                o.capture = false;
+                o.save(&path);
+            }
+            return true;
+        }
         if just & 16 != 0 {
-            if self.screen.phone || !self.settings {
+            if phone || !self.settings {
                 return false;
             }
             self.settings = false;
-            self.options.focus = false;
+            o.focus = false;
             return true;
         }
-        if !self.settings && home {
-            if just & 32 != 0 {
-                self.options.focus = false
-            }
-            if just & 64 != 0 {
-                self.options.focus = true
-            }
-        }
-        if just & 8 != 0
-            || (!self.settings
-                && home
-                && (click == 1 || (self.options.focus && just & (1 | 128) != 0)))
-        {
-            self.settings = !self.settings;
-            self.options.page = 0;
-            self.options.row = 0;
-            self.options.focus = false;
-            self.pending = false;
-            self.toast = 0;
-            return true;
-        }
+        let select = just & 129 != 0;
         if !self.settings {
-            if just & 6 != 0 {
-                self.change_volume(if just & 2 != 0 { 1 } else { -1 })
+            if self.g.title || self.g.dead >= self.g.finished() {
+                if just & 32 != 0 || click == 10 {
+                    o.focus = false;
+                }
+                if just & 64 != 0 {
+                    o.focus = true;
+                }
+                if click == 1 || (o.focus && select) {
+                    self.settings = true;
+                    o.page = Page::Main;
+                    o.row = 0;
+                    o.focus = false;
+                    self.pending = false;
+                }
             }
             return true;
         }
-        let count = self.menu_count();
-        let path = self.option_path();
-        let click = if click != 0 {
-            // Desktop sends the pointer Y relative to the card top.
-            let y = click as i32 + 140;
-            let Some(row) =
-                (0..count).find(|&i| (self.row_y(i) - 4..self.row_y(i) + 32).contains(&y))
-            else {
-                return true;
-            };
-            row as u32 + 2
-        } else {
-            0
-        };
-        let o = &mut self.options;
+
+        let rows = o.rows(phone);
+        let last = rows.len() - 1;
         if just & 256 != 0 {
-            o.row = (o.row + count - 1) % count
+            o.row = (o.row + last) % rows.len()
         }
         if just & 512 != 0 {
-            o.row = (o.row + 1) % count
+            o.row = (o.row + 1) % rows.len()
         }
-        if click >= 2 && click as usize <= count + 1 {
-            o.row = click as usize - 2;
+        if click != 0 {
+            let y = click as i32 + 90;
+            let Some(i) = rows.iter().position(|&r| (r - 5..r + 33).contains(&y)) else {
+                return true;
+            };
+            o.row = i;
         }
-        let select = just & (1 | 128) != 0 || click >= 2;
-        let dir = if just & 32 != 0 || just & (1 << 24) != 0 {
+        let select = select || click != 0;
+        let dir = if just & 32 != 0 || self.prior & (1 << 24) != 0 {
             -1
-        } else if just & 64 != 0 || select {
+        } else if just & 64 != 0 {
             1
         } else {
             0
         };
+        let adjust = if dir == 0 && select { 1 } else { dir };
         let row = o.row;
-        if o.page == 0 && row == 0 {
-            let delta = if just & 768 != 0 {
-                0
-            } else if just & 2 != 0 {
-                1
-            } else if just & 4 != 0 {
-                -1
-            } else {
-                dir
-            };
-            if delta != 0 {
-                self.change_volume(delta);
-                self.toast = 0;
+        if row == last {
+            if select {
+                if o.page == Page::Main {
+                    self.settings = false;
+                } else {
+                    o.row = phone as usize
+                        + match o.page {
+                            Page::Bird => 1,
+                            Page::Keyboard => 2,
+                            _ => 3,
+                        };
+                    o.page = Page::Main;
+                }
             }
-        } else if select && row == count - 1 {
-            if o.page == 0 {
-                self.settings = false;
-                o.focus = false;
-            } else {
-                o.row = (if self.screen.phone { 1 } else { 0 }) + o.page as usize;
-                o.page = 0;
+            return true;
+        }
+        match o.page {
+            Page::Main if row == 0 => {
+                if adjust != 0 {
+                    self.volume = (self.volume + adjust * 5).clamp(0, 100);
+                    unsafe { crate::gain(self.audio_gain()) };
+                    self.save(true);
+                    self.play(4);
+                }
             }
-        } else if o.page == 0 {
-            if self.screen.phone && row == 1 && dir != 0 {
-                o.gta = !o.gta;
-                o.save(&path)
-            } else if select && row < count - 1 {
-                o.page = (row - self.screen.phone as usize) as u8;
-                o.row = 0;
+            Page::Main if phone && row == 1 => {
+                if adjust != 0 {
+                    o.brightness = (o.brightness as i32 + adjust * 5).clamp(30, 100) as u8;
+                    o.save(&path);
+                }
             }
-        } else if row < 4 && dir != 0 {
-            o.change(dir);
-            o.save(&path);
-        } else if row == 4 && select {
-            if o.page == 1 {
-                o.keys = DEFAULT_KEYS
-            } else {
-                o.pad = DEFAULT_PAD
+            Page::Main => {
+                if select {
+                    o.page = match row - phone as usize {
+                        1 => Page::Bird,
+                        2 => Page::Keyboard,
+                        _ => Page::Gamepad,
+                    };
+                    o.row = 0;
+                }
             }
-            o.save(&path);
+            Page::Bird => {
+                if adjust != 0 {
+                    if row == 0 {
+                        o.mode = cycle(o.mode, adjust, 3)
+                    } else if o.mode == 1 {
+                        o.hue = cycle(o.hue, adjust, 24)
+                    } else {
+                        o.style = cycle(o.style, adjust, 3)
+                    }
+                    o.save(&path);
+                }
+            }
+            Page::Keyboard | Page::Gamepad => {
+                if row == 1 && select {
+                    if o.page == Page::Keyboard {
+                        o.key = 32
+                    } else {
+                        o.pad = 0
+                    }
+                    o.save(&path);
+                } else if row == 0 && select {
+                    o.capture = true;
+                    o.armed = false;
+                } else if row == 0 && dir != 0 && o.page == Page::Gamepad {
+                    o.pad = cycle(o.pad, dir, 5);
+                    o.save(&path);
+                }
+            }
         }
         true
     }
     pub fn paint_options(&mut self) {
-        let count = self.menu_count();
-        let rows: [i32; 6] = std::array::from_fn(|i| self.row_y(i.min(count - 1)));
         let o = &self.options;
         let s = &mut self.screen;
         if !self.settings {
             if (self.g.title || self.g.dead >= self.g.finished()) && self.g.fade == 0 {
-                if self.g.title {
-                    s.label(
-                        144,
-                        282,
-                        2,
-                        &format!("MENU {} / {}", keyname(o.keys[3]), PADS[o.pad[3] as usize]),
-                        [220, 132, 0],
-                    );
-                }
-                if o.focus {
-                    s.fill(182, 402, 56, 3, GREEN, 1.);
-                }
+                let x = if o.focus { 210 } else { 78 };
+                let pulse = 0.5 + 0.5 * (self.clock * 4.5).sin();
+                let w = 64 + 4 * (pulse * 4.) as i32;
+                s.fill(
+                    x - w / 2 - 5,
+                    399,
+                    w + 10,
+                    12,
+                    [255, 183, 28],
+                    0.15 + 0.28 * pulse,
+                );
+                s.fill(x - w / 2 - 2, 401, w + 4, 8, INK, 1.);
+                s.fill(
+                    x - w / 2,
+                    403,
+                    w,
+                    4,
+                    [255, 195 + (pulse * 52.) as u8, 38],
+                    1.,
+                );
+                s.fill(x - w / 2 + 2, 403, w - 4, 2, [255, 255, 183], 0.8);
             }
             return;
         }
@@ -297,99 +337,159 @@ impl App {
         s.sprite(if self.g.day { "bg_day" } else { "bg_night" }, 0, 0);
         s.sprite("land", self.g.land, 400);
         let title = match o.page {
-            1 => "KEYBOARD",
-            2 => "GAMEPAD",
-            _ => "SETTINGS",
+            Page::Main => "SETTINGS",
+            Page::Keyboard => "KEYBOARD",
+            Page::Gamepad => "GAMEPAD",
+            Page::Bird => "BIRD",
         };
-        s.sprite(title, 36, 62);
-        s.sprite("settings_card", 25, 120);
-        for i in 0..count {
-            let y = rows[i];
-            let (name, value) = if o.page == 0 {
-                if i == 0 {
-                    ("VOLUME", self.volume.to_string())
-                } else if i == count - 1 {
-                    ("DONE", String::new())
-                } else {
-                    match i + if s.phone { 0 } else { 1 } {
-                        1 => ("COLOR", if o.gta { "GTA".into() } else { "ORIG".into() }),
-                        2 => ("KEYBOARD", ">".into()),
-                        _ => ("GAMEPAD", ">".into()),
-                    }
-                }
-            } else if i < 4 {
-                (
-                    LABELS[i],
-                    if o.page == 1 {
-                        keyname(o.keys[i])
-                    } else {
-                        PADS[o.pad[i] as usize].to_owned()
-                    },
-                )
-            } else if i == 4 {
-                ("RESET", String::new())
-            } else {
-                ("DONE", String::new())
-            };
-            if i == count - 1 {
+        s.sprite(title, 36, 18);
+        s.sprite("settings_card", 25, 76);
+        let rows = o.rows(s.phone);
+        for (i, &y) in rows.iter().enumerate() {
+            let active = i == o.row;
+            if i == rows.len() - 1 {
                 s.sprite("done", 94, y - 6);
-                s.label(144, y + 6, 2, "DONE", if i == o.row { GREEN } else { INK });
-                if i == o.row {
+                s.label(144, y + 6, 2, "DONE", if active { GREEN } else { INK });
+                if active {
                     s.label(110, y + 6, 2, ">", GREEN);
                 }
                 continue;
             }
-            if i == o.row {
+            if active {
                 s.sprite("selection", 35, y - 6);
             }
+            let mut level = None;
+            let key = if o.key == 32 {
+                "SPACE".into()
+            } else {
+                (o.key as char).to_string()
+            };
+            let (name, value) = match o.page {
+                Page::Main if i == 0 => {
+                    level = Some(self.volume);
+                    ("VOLUME", "")
+                }
+                Page::Main if s.phone && i == 1 => {
+                    level = Some(o.brightness as i32);
+                    ("BRIGHT", "")
+                }
+                Page::Main => match i - s.phone as usize {
+                    1 => ("BIRD COLOR", ">"),
+                    2 => ("KEYBOARD", ">"),
+                    _ => ("GAMEPAD", ">"),
+                },
+                Page::Bird if i == 0 => ("MODE", MODES[o.mode as usize]),
+                Page::Bird if o.mode == 1 => ("HUE", ""),
+                Page::Bird => ("STYLE", STYLES[o.style as usize]),
+                _ if i == 1 => ("RESET", ">"),
+                _ if o.capture => ("FLAP", "PRESS"),
+                Page::Keyboard => ("FLAP", key.as_str()),
+                _ => ("FLAP", PADS[o.pad as usize]),
+            };
             s.label(
                 50 + name.len() as i32 * 6,
                 y + 6,
                 2,
                 name,
-                if i == o.row { INK } else { [149, 75, 48] },
+                if active { INK } else { [149, 75, 48] },
             );
-            if value == ">" || value.is_empty() {
-                s.label(230, y + 6, 2, ">", if i == o.row { GREEN } else { ORANGE });
-            } else {
-                s.label(163, y + 6, 2, "<", ORANGE);
-                s.label(237, y + 6, 2, ">", ORANGE);
-                if o.page == 0 && i == 0 {
-                    s.digits(self.volume, 200 + value.len() as i32 * 8, y + 4);
-                } else {
-                    s.label(200, y + 6, 2, &value, INK);
-                }
+            if value == ">" {
+                s.label(230, y + 6, 2, ">", if active { GREEN } else { ORANGE });
+                continue;
             }
-        }
-        if o.page == 0 {
-            for i in 0..10 {
-                s.fill(
-                    54 + i * 18,
-                    rows[0] + 43,
-                    15,
-                    12,
-                    if i * 10 < self.volume {
+            let arrows = o.page != Page::Keyboard && !o.capture;
+            if arrows {
+                s.label(136, y + 6, 2, "<", ORANGE);
+                s.label(239, y + 6, 2, ">", ORANGE);
+            }
+            if let Some(n) = level {
+                s.digits(n, 187 + n.to_string().len() as i32 * 8, y + 4);
+                for j in 0..20 {
+                    let c = if j * 5 >= n {
+                        [180, 151, 102]
+                    } else if i == 0 {
                         [78, 163, 50]
                     } else {
-                        [180, 151, 102]
-                    },
-                    1.,
-                );
+                        [244, 145, 38]
+                    };
+                    s.fill(54 + j * 9, y + 38, 7, 10, c, 1.);
+                }
+            } else if name == "HUE" {
+                s.fill(164, y + 3, 56, 20, INK, 1.);
+                s.fill(166, y + 5, 52, 16, hue(o.hue as f32 / 24.), 1.);
+            } else {
+                s.label(187, y + 6, 2, value, if o.capture { GREEN } else { INK });
             }
         }
-        s.label(
-            144,
-            430,
-            1,
-            if o.page == 2 {
-                "LEFT / RIGHT   SWAP BUTTONS"
-            } else {
-                "LEFT / RIGHT   ADJUST"
-            },
-            INK,
-        );
+        let mut tip = "LEFT / RIGHT   ADJUST";
+        match o.page {
+            Page::Main if s.phone && o.row == 1 => tip = "PHONE BRIGHTNESS",
+            Page::Bird => {
+                let f = [0, 1, 2, 1][(self.clock * 8.) as usize % 4];
+                let c = if o.mode == 0 {
+                    (self.clock as i32 / 2) % 3
+                } else {
+                    0
+                };
+                s.sprite(
+                    &format!("bird{c}_{f}"),
+                    120,
+                    114 + ((self.clock * 4.).sin() * 4.) as i32,
+                );
+                if o.mode == 0 {
+                    s.label(144, 275, 2, "DEFAULT", INK);
+                    s.label(144, 302, 1, "NEW COLOR EACH RUN", INK);
+                }
+                if o.mode == 1 {
+                    for i in 0..24 {
+                        let x = 60 + i * 7;
+                        if i == o.hue as i32 {
+                            s.fill(x - 1, 301, 9, 20, INK, 1.)
+                        }
+                        s.fill(x, 304, 6, 14, hue(i as f32 / 24.), 1.);
+                    }
+                }
+                if o.mode == 2 {
+                    s.label(
+                        144,
+                        306,
+                        1,
+                        ["SMOOTH COLOR BLEND", "SOFT LIGHT PULSE", "COLOR STEPS"][o.style as usize],
+                        INK,
+                    );
+                }
+            }
+            Page::Keyboard | Page::Gamepad => {
+                s.label(
+                    144,
+                    199,
+                    1,
+                    if o.capture {
+                        "PRESS A NEW INPUT"
+                    } else {
+                        "SELECT FLAP TO REBIND"
+                    },
+                    INK,
+                );
+                s.label(
+                    144,
+                    216,
+                    1,
+                    if o.page == Page::Keyboard {
+                        "SPACE / A TO Z EXCEPT WASD / 0 TO 9"
+                    } else {
+                        "X / Y / A / LB / RB"
+                    },
+                    INK,
+                );
+                tip = if o.capture {
+                    "BACK TO CANCEL"
+                } else {
+                    "SELECT TO CONFIRM"
+                };
+            }
+            _ => {}
+        }
+        s.label(144, 430, 1, tip, INK);
     }
 }
-const INK: [u8; 3] = [83, 56, 71];
-const GREEN: [u8; 3] = [0, 158, 65];
-const ORANGE: [u8; 3] = [210, 82, 27];
