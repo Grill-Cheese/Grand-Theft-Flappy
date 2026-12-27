@@ -2,13 +2,15 @@
 
 Play Flappy Bird on the **GTA VI phone** or as a **standalone Windows game**. Both run natively on PC. The offline builder uses your own Flappy Bird 1.3 APK.
 
-**[Download the Windows builder](https://github.com/Grill-Cheese/Grand-Theft-Flappy/releases/latest/download/Grand-Theft-Flappy-Windows-x64.zip)** · Windows 10/11 x64 · R13
+**[Download the Windows builder](https://github.com/Grill-Cheese/Grand-Theft-Flappy/releases/latest/download/Grand-Theft-Flappy-Windows-x64.zip)** · Windows 10/11 x64 · R15
 
 <p align="center">
   <img src="docs/screenshots/gta-title.png" height="290" alt="Flappy Bird on the GTA VI phone with Play selected">
   <img src="docs/screenshots/gta-settings.png" height="290" alt="Phone settings with volume at 20 and brightness at 55">
   <img src="docs/screenshots/gta-results.png" height="290" alt="GTA VI phone results screen with the settings gear beside Play">
 </p>
+
+**R15 fixes a phone input issue on VIctoryBogdy.** If the app opened but ignored Play, navigation or Back, rebuild the mod and replace the old plugin.
 
 ## Get started
 
@@ -54,7 +56,7 @@ a3e6958ce2100966f4e207778e4cdbe72788214148c7f4bfd042ba365498deb3
 
 The download contains no APK or extracted game assets. The unsigned builder reads the artwork, sprite layout and five sounds locally. It never runs Android code or installs files for you. Keep generated builds private because they contain those assets.
 
-- Target setup — GTA VI 1.0.2.1, VISE 0.9.1 and ViceHook 0.20.
+- R15 was tested on VIctoryBogdy 3.2.0 with VISE 1.1.0 and ViceHook 0.34.0.
 - Both versions save volume and high score in `%LOCALAPPDATA%\FlappyBirdVISE\settings.txt`. Other preferences are separate for each version.
 - To uninstall the mod, close GTA and remove `FlappyBird.asi`.
 - To compile the builder, install Rust stable (x64 MSVC) and Visual Studio C++ Build Tools with the Windows SDK. Run `Rebuild.cmd`. Cargo may download dependencies. No APK is needed for this step.
